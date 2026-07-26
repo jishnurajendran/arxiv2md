@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.env
+.venv
+venv/
+*.log
+.DS_Store
+*.tar.gz
+*.tar
+*.pdf
+.streamlit/secrets.toml
