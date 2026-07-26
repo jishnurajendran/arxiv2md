@@ -1178,7 +1178,7 @@ def main():
     <div class="main-container">
         <div class="header">
             <h1 class="header-title">arXiv 📄 Markdown</h1>
-            <p class="header-subtitle">Transform papers into beautiful markdown</p>
+            <p class="header-subtitle">Convert arxiv to markdown</p>
         </div>
     </div>
     """, unsafe_allow_html=True)
