@@ -367,7 +367,7 @@ def _clean_markdown_tables(markdown: str) -> str:
 
 
 def _clean_katex_math_body(body: str) -> str:
-    """Clean TeX comments, unsupported size switches, and split envs for KaTeX."""
+    """Clean TeX comments, font switches, split envs, and indentation for KaTeX/CommonMark."""
     body = re.sub(r'(?m)^\s*%.*(?:\r?\n)?', '', body)
     body = re.sub(r'\\label\{[^}]*\}', '', body)
     body = re.sub(
@@ -377,7 +377,9 @@ def _clean_katex_math_body(body: str) -> str:
     )
     body = body.replace(r'\begin{split}', r'\begin{aligned}').replace(r'\end{split}', r'\end{aligned}')
     body = re.sub(r'\\mathrm\s+([A-Za-z]+)', r'\\mathrm{\1}', body)
-    return body.strip()
+    # Strip blank lines and indentation so CommonMark never splits math into a code block
+    lines = [ln.strip() for ln in body.splitlines() if ln.strip()]
+    return "\n".join(lines)
 
 
 def _normalize_markdown_math(markdown: str) -> str:
@@ -393,22 +395,25 @@ def _normalize_markdown_math(markdown: str) -> str:
     for env, katex_env in env_map.items():
         def _fmt_env(body: str, inner: Optional[str] = katex_env) -> str:
             cleaned_body = _clean_katex_math_body(body)
+            if not cleaned_body:
+                return ""
             if inner:
-                return f"\n$$\n\\begin{{{inner}}}\n{cleaned_body}\n\\end{{{inner}}}\n$$\n"
-            return f"\n$$\n{cleaned_body}\n$$\n"
+                return f"\n\n$$\n\\begin{{{inner}}}\n{cleaned_body}\n\\end{{{inner}}}\n$$\n\n"
+            return f"\n\n$$\n{cleaned_body}\n$$\n\n"
 
         wrapped_pat = rf'\$\$\s*\\begin\{{{env}(\*?)\}}(.*?)\\end\{{{env}\1\}}\s*\$\$'
         markdown = re.sub(wrapped_pat, lambda m: _fmt_env(m.group(2)), markdown, flags=re.DOTALL)
         bare_pat = rf'\\begin\{{{env}(\*?)\}}(.*?)\\end\{{{env}\1\}}'
         markdown = re.sub(bare_pat, lambda m: _fmt_env(m.group(2)), markdown, flags=re.DOTALL)
 
-    # Clean any remaining $$...$$ display math blocks for KaTeX
-    markdown = re.sub(
-        r'\$\$(.*?)\$\$',
-        lambda m: f"$$\n{_clean_katex_math_body(m.group(1))}\n$$",
-        markdown,
-        flags=re.DOTALL,
-    )
+    # Clean any remaining $$...$$ display math blocks and ensure surrounding blank lines
+    def _clean_display_math(match: re.Match) -> str:
+        cleaned_body = _clean_katex_math_body(match.group(1))
+        if not cleaned_body:
+            return ""
+        return f"\n\n$$\n{cleaned_body}\n$$\n\n"
+
+    markdown = re.sub(r'[ \t]*\$\$(.*?)\$\$[ \t]*', _clean_display_math, markdown, flags=re.DOTALL)
     markdown = _clean_markdown_tables(markdown)
     # Collapse excessive blank lines
     markdown = re.sub(r'\n{3,}', '\n\n', markdown)
@@ -476,6 +481,12 @@ def _normalize_org_output(org_text: str) -> str:
         r'([^\n])[ \t]*(\\begin\{(?:equation|align|gather|multline|eqnarray)\*?\})',
         r'\1\n\n\2',
         org_text,
+    )
+    org_text = re.sub(
+        r'([^\n])[ \t]*(\\\[.*?\\\])',
+        r'\1\n\n\2',
+        org_text,
+        flags=re.DOTALL,
     )
     org_text = re.sub(r'\n{3,}', '\n\n', org_text)
     cleaned = org_text.strip()
@@ -1220,6 +1231,11 @@ button[data-testid="stBaseButton-primary"]:active {{
 }}
 .st-key-preview_card tbody tr:nth-child(even) {{
     background: rgba(242, 239, 234, 0.35);
+}}
+.st-key-preview_card .katex-display {{
+    overflow-x: auto !important;
+    overflow-y: hidden !important;
+    padding: 0.25rem 0 !important;
 }}
 
 /* Conversion log panel */
