@@ -1,16 +1,18 @@
-import streamlit as st
-import re
+import html
+import json
+import logging
 import os
+import re
+import shutil
+import subprocess
 import tarfile
 import tempfile
+import time
+import xml.etree.ElementTree as ET
+from typing import Callable, Dict, List, Optional, Tuple
+
 import requests
-import subprocess
-import shutil
-import logging
-from pathlib import Path
-from typing import Optional, List, Tuple
-import io
-import base64
+import streamlit as st
 
 try:
     import pypandoc
@@ -27,835 +29,43 @@ try:
 except ImportError:
     fitz = None
 
+
 st.set_page_config(
-    page_title="arXiv 📄 Markdown",
+    page_title="arXiv to Markdown",
     page_icon="📄",
-    layout="wide",
-    initial_sidebar_state="collapsed"
+    layout="centered",
+    initial_sidebar_state="collapsed",
 )
-
-CUSTOM_CSS = """
-<style>
-@import url('https://fonts.googleapis.com/css2?family=Baloo+2:wght@400;600;700;800&family=Space+Grotesk:wght@300;400;500;600;700&display=swap');
-
-:root {
-    --bg-dark: #0a0a0f;
-    --bg-card: rgba(15, 15, 25, 0.85);
-    --bg-card-hover: rgba(20, 20, 35, 0.9);
-    --text-primary: rgba(255, 255, 255, 0.95);
-    --text-secondary: rgba(255, 255, 255, 0.55);
-    --accent-pink: #ff2d7a;
-    --accent-purple: #7c3aed;
-    --accent-cyan: #00d4ff;
-    --accent-yellow: #ffd600;
-    --shadow-soft: 0 20px 60px rgba(0, 0, 0, 0.4), 0 8px 24px rgba(0, 0, 0, 0.3);
-    --shadow-hard: 0 30px 80px rgba(124, 58, 237, 0.35), 0 12px 32px rgba(255, 45, 122, 0.2);
-    --shadow-glow: 0 0 40px rgba(124, 58, 237, 0.5), 0 0 80px rgba(255, 45, 122, 0.3);
-}
-
-* {
-    margin: 0;
-    padding: 0;
-    box-sizing: border-box;
-}
-
-html, body, [data-testid="stAppViewContainer"] {
-    background: var(--bg-dark);
-    min-height: 100vh;
-    font-family: 'Space Grotesk', sans-serif;
-}
-
-/* Subtle grain overlay - reduced opacity */
-.grain-overlay {
-    position: fixed;
-    top: 0;
-    left: 0;
-    width: 100%;
-    height: 100%;
-    pointer-events: none;
-    z-index: 9999;
-    opacity: 0.015;
-    background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 256 256' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='noise'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='4' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23noise)'/%3E%3C/svg%3E");
-    animation: grainShift 8s steps(10) infinite;
-}
-
-@keyframes grainShift {
-    0%, 100% { transform: translate(0, 0); }
-    10% { transform: translate(-5%, 3%); }
-    20% { transform: translate(4%, -2%); }
-    30% { transform: translate(-3%, -4%); }
-    40% { transform: translate(2%, 5%); }
-    50% { transform: translate(-4%, 1%); }
-    60% { transform: translate(3%, -3%); }
-    70% { transform: translate(-2%, 4%); }
-    80% { transform: translate(5%, -1%); }
-    90% { transform: translate(-1%, -5%); }
-}
-
-/* Ambient gradient orbs - subtle background depth */
-.ambient-orbs {
-    position: fixed;
-    top: 0;
-    left: 0;
-    width: 100%;
-    height: 100%;
-    pointer-events: none;
-    z-index: 0;
-    overflow: hidden;
-}
-
-.ambient-orb {
-    position: absolute;
-    border-radius: 50%;
-    filter: blur(120px);
-    opacity: 0.15;
-    animation: orbFloat 30s ease-in-out infinite;
-}
-
-@keyframes orbFloat {
-    0%, 100% { transform: translate3d(0, 0, 0) scale(1); }
-    33% { transform: translate3d(80px, -60px, 0) scale(1.1); }
-    66% { transform: translate3d(-40px, 80px, 0) scale(0.9); }
-}
-
-/* Main Container */
-.main-container {
-    position: relative;
-    z-index: 10;
-    max-width: 900px;
-    margin: 0 auto;
-    padding: 60px 24px 100px;
-}
-
-/* Header with 3D Effect */
-.header {
-    text-align: center;
-    margin-bottom: 60px;
-    animation: headerReveal 1s cubic-bezier(0.34, 1.56, 0.64, 1) forwards;
-    opacity: 0;
-    transform: translateY(30px);
-}
-
-@keyframes headerReveal {
-    to { opacity: 1; transform: translateY(0); }
-}
-
-.header-title {
-    font-family: 'Baloo 2', cursive;
-    font-weight: 800;
-    font-size: clamp(2.5rem, 6vw, 4.5rem);
-    line-height: 1.1;
-    letter-spacing: -0.02em;
-    background: linear-gradient(135deg, 
-        #fff 0%, 
-        #f0f0ff 25%, 
-        #e8d5ff 50%, 
-        #ffd5f0 75%, 
-        #fff 100%
-    );
-    background-size: 200% 200%;
-    -webkit-background-clip: text;
-    -webkit-text-fill-color: transparent;
-    background-clip: text;
-    text-fill-color: transparent;
-    filter: drop-shadow(0 4px 20px rgba(124, 58, 237, 0.4))
-            drop-shadow(0 8px 40px rgba(255, 45, 122, 0.25))
-            drop-shadow(0 0 60px rgba(0, 212, 255, 0.15));
-    animation: titleShimmer 4s ease-in-out infinite;
-}
-
-@keyframes titleShimmer {
-    0%, 100% { background-position: 0% 50%; filter: drop-shadow(0 4px 20px rgba(124, 58, 237, 0.4)) drop-shadow(0 8px 40px rgba(255, 45, 122, 0.25)) drop-shadow(0 0 60px rgba(0, 212, 255, 0.15)); }
-    50% { background-position: 100% 50%; filter: drop-shadow(0 4px 20px rgba(255, 45, 122, 0.4)) drop-shadow(0 8px 40px rgba(0, 212, 255, 0.25)) drop-shadow(0 0 60px rgba(124, 58, 237, 0.15)); }
-}
-
-.header-subtitle {
-    font-family: 'Space Grotesk', sans-serif;
-    font-weight: 400;
-    font-size: clamp(1rem, 2vw, 1.25rem);
-    color: rgba(255, 255, 255, 0.6);
-    margin-top: 12px;
-    letter-spacing: 0.05em;
-    text-transform: uppercase;
-}
-
-/* Input Card - dark glassmorphism */
-.input-card {
-    background: rgba(15, 15, 25, 0.85);
-    border-radius: 28px;
-    padding: 40px 36px;
-    box-shadow: 
-        0 20px 60px rgba(0, 0, 0, 0.4),
-        0 8px 24px rgba(0, 0, 0, 0.3),
-        inset 0 1px 0 rgba(255, 255, 255, 0.05);
-    backdrop-filter: blur(20px);
-    -webkit-backdrop-filter: blur(20px);
-    border: 1px solid rgba(124, 58, 237, 0.15);
-    animation: cardReveal 0.8s cubic-bezier(0.34, 1.56, 0.64, 1) forwards;
-    animation-delay: 0.2s;
-    opacity: 0;
-    transform: translateY(40px) scale(0.95);
-    position: relative;
-    overflow: hidden;
-}
-
-.input-card::before {
-    content: '';
-    position: absolute;
-    top: 0;
-    left: 0;
-    right: 0;
-    height: 2px;
-    background: linear-gradient(90deg, var(--accent-pink), var(--accent-purple), var(--accent-cyan), var(--accent-yellow));
-    background-size: 300% 100%;
-    animation: borderFlow 3s linear infinite;
-}
-
-.input-card::after {
-    content: '';
-    position: absolute;
-    top: 0;
-    left: 0;
-    right: 0;
-    bottom: 0;
-    background: radial-gradient(ellipse at 50% 0%, rgba(124, 58, 237, 0.08) 0%, transparent 60%);
-    pointer-events: none;
-}
-
-@keyframes borderFlow {
-    0% { background-position: 0% 50%; }
-    100% { background-position: 300% 50%; }
-}
-
-@keyframes cardReveal {
-    to { opacity: 1; transform: translateY(0) scale(1); }
-}
-
-.input-wrapper {
-    position: relative;
-    margin-bottom: 24px;
-}
-
-.input-label {
-    display: block;
-    font-family: 'Space Grotesk', sans-serif;
-    font-weight: 500;
-    font-size: 0.875rem;
-    color: rgba(255, 255, 255, 0.55);
-    margin-bottom: 10px;
-    letter-spacing: 0.02em;
-}
-
-.stTextInput > div > div > input {
-    font-family: 'Space Grotesk', sans-serif !important;
-    font-size: 1.125rem !important;
-    font-weight: 400 !important;
-    color: rgba(255, 255, 255, 0.95) !important;
-    background: rgba(10, 10, 20, 0.7) !important;
-    border: 2px solid rgba(124, 58, 237, 0.2) !important;
-    border-radius: 16px !important;
-    padding: 18px 22px !important;
-    box-shadow: 
-        inset 0 2px 8px rgba(0, 0, 0, 0.3),
-        0 0 0 1px rgba(124, 58, 237, 0.1) !important;
-    transition: all 0.3s cubic-bezier(0.34, 1.56, 0.64, 1) !important;
-}
-
-.stTextInput > div > div > input:focus {
-    border-color: var(--accent-purple) !important;
-    box-shadow: 
-        0 0 0 4px rgba(124, 58, 237, 0.2),
-        0 8px 32px rgba(124, 58, 237, 0.15),
-        inset 0 2px 8px rgba(0, 0, 0, 0.3) !important;
-    outline: none !important;
-    transform: translateY(-2px);
-    background: rgba(15, 15, 30, 0.85) !important;
-}
-
-.stTextInput > div > div > input::placeholder {
-    color: rgba(255, 255, 255, 0.35) !important;
-    font-weight: 400 !important;
-}
-
-/* Convert Button */
-.convert-btn {
-    width: 100%;
-    padding: 20px 32px !important;
-    font-family: 'Baloo 2', cursive !important;
-    font-weight: 700 !important;
-    font-size: 1.25rem !important;
-    color: #fff !important;
-    background: linear-gradient(135deg, var(--accent-pink), var(--accent-purple)) !important;
-    border: none !important;
-    border-radius: 18px !important;
-    cursor: pointer !important;
-    box-shadow: 
-        0 8px 32px rgba(255, 45, 122, 0.4),
-        0 4px 16px rgba(124, 58, 237, 0.3),
-        inset 0 1px 0 rgba(255, 255, 255, 0.2) !important;
-    transition: all 0.3s cubic-bezier(0.34, 1.56, 0.64, 1) !important;
-    position: relative !important;
-    overflow: hidden !important;
-    animation: pulseGlow 3s ease-in-out infinite !important;
-}
-
-.convert-btn::before {
-    content: '';
-    position: absolute;
-    top: 0;
-    left: -100%;
-    width: 100%;
-    height: 100%;
-    background: linear-gradient(90deg, transparent, rgba(255,255,255,0.3), transparent);
-    animation: shimmer 2s ease-in-out infinite;
-}
-
-@keyframes shimmer {
-    0% { left: -100%; }
-    100% { left: 100%; }
-}
-
-@keyframes pulseGlow {
-    0%, 100% { 
-        box-shadow: 
-            0 8px 32px rgba(255, 45, 122, 0.4),
-            0 4px 16px rgba(124, 58, 237, 0.3),
-            inset 0 1px 0 rgba(255, 255, 255, 0.2);
-    }
-    50% { 
-        box-shadow: 
-            0 12px 48px rgba(255, 45, 122, 0.55),
-            0 6px 24px rgba(124, 58, 237, 0.45),
-            inset 0 1px 0 rgba(255, 255, 255, 0.2),
-            0 0 60px rgba(124, 58, 237, 0.3);
-    }
-}
-
-.convert-btn:hover {
-    transform: translateY(-4px) scale(1.02) !important;
-    box-shadow: 
-        0 16px 48px rgba(255, 45, 122, 0.5),
-        0 8px 24px rgba(124, 58, 237, 0.4),
-        inset 0 1px 0 rgba(255, 255, 255, 0.25),
-        0 0 80px rgba(124, 58, 237, 0.4) !important;
-}
-
-.convert-btn:active {
-    transform: translateY(-2px) scale(0.98) !important;
-}
-
-.convert-btn:disabled {
-    opacity: 0.6;
-    cursor: not-allowed !important;
-    animation: none !important;
-}
-
-/* Processing Spinner */
-.processing-container {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    padding: 60px 20px;
-    animation: fadeIn 0.3s ease-out;
-}
-
-@keyframes fadeIn {
-    from { opacity: 0; transform: translateY(10px); }
-    to { opacity: 1; transform: translateY(0); }
-}
-
-.orbit-spinner {
-    position: relative;
-    width: 100px;
-    height: 100px;
-    margin-bottom: 24px;
-}
-
-.orbit-ring {
-    position: absolute;
-    border: 3px solid transparent;
-    border-radius: 50%;
-    border-top-color: var(--ring-color);
-    border-right-color: var(--ring-color);
-    animation: orbitSpin 2s linear infinite;
-    filter: drop-shadow(0 0 12px var(--ring-color));
-}
-
-.orbit-ring:nth-child(1) { width: 100px; height: 100px; --ring-color: var(--accent-pink); animation-duration: 2s; }
-.orbit-ring:nth-child(2) { width: 70px; height: 70px; top: 15px; left: 15px; --ring-color: var(--accent-purple); animation-duration: 1.5s; animation-direction: reverse; }
-.orbit-ring:nth-child(3) { width: 40px; height: 40px; top: 30px; left: 30px; --ring-color: var(--accent-cyan); animation-duration: 1s; }
-
-@keyframes orbitSpin {
-    from { transform: rotate(0deg); }
-    to { transform: rotate(360deg); }
-}
-
-.orbit-core {
-    position: absolute;
-    top: 50%;
-    left: 50%;
-    transform: translate(-50%, -50%);
-    width: 24px;
-    height: 24px;
-    border-radius: 50%;
-    background: linear-gradient(135deg, var(--accent-pink), var(--accent-purple), var(--accent-cyan));
-    background-size: 200% 200%;
-    animation: corePulse 1.5s ease-in-out infinite, coreShimmer 3s linear infinite;
-    box-shadow: 
-        0 0 20px rgba(255, 45, 122, 0.6),
-        0 0 40px rgba(124, 58, 237, 0.4),
-        0 0 60px rgba(0, 212, 255, 0.3);
-}
-
-@keyframes corePulse {
-    0%, 100% { transform: translate(-50%, -50%) scale(1); }
-    50% { transform: translate(-50%, -50%) scale(1.2); }
-}
-
-@keyframes coreShimmer {
-    0% { background-position: 0% 50%; }
-    100% { background-position: 200% 50%; }
-}
-
-.processing-text {
-    font-family: 'Space Grotesk', sans-serif;
-    font-weight: 500;
-    font-size: 1.125rem;
-    color: rgba(255, 255, 255, 0.85);
-    text-align: center;
-    max-width: 400px;
-    line-height: 1.6;
-}
-
-.processing-text .step {
-    color: var(--accent-cyan);
-    font-weight: 600;
-}
-
-/* Output Cards */
-.output-section {
-    margin-top: 40px;
-    animation: slideUp 0.6s cubic-bezier(0.34, 1.56, 0.64, 1) forwards;
-    opacity: 0;
-    transform: translateY(30px);
-}
-
-@keyframes slideUp {
-    to { opacity: 1; transform: translateY(0); }
-}
-
-.status-badge {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    padding: 10px 20px;
-    border-radius: 100px;
-    font-family: 'Space Grotesk', sans-serif;
-    font-weight: 600;
-    font-size: 0.875rem;
-    margin-bottom: 24px;
-    animation: badgePop 0.5s cubic-bezier(0.34, 1.56, 0.64, 1) forwards;
-    animation-delay: 0.3s;
-    opacity: 0;
-    transform: scale(0.8);
-}
-
-@keyframes badgePop {
-    to { opacity: 1; transform: scale(1); }
-}
-
-.status-badge.success {
-    background: linear-gradient(135deg, rgba(76, 175, 80, 0.15), rgba(76, 175, 80, 0.05));
-    color: #4caf50;
-    border: 1px solid rgba(76, 175, 80, 0.3);
-    box-shadow: 0 4px 20px rgba(76, 175, 80, 0.15);
-}
-
-.status-badge.warning {
-    background: linear-gradient(135deg, rgba(255, 152, 0, 0.15), rgba(255, 152, 0, 0.05));
-    color: #ff9800;
-    border: 1px solid rgba(255, 152, 0, 0.3);
-    box-shadow: 0 4px 20px rgba(255, 152, 0, 0.15);
-}
-
-/* Tabs */
-.custom-tabs {
-    display: flex;
-    gap: 8px;
-    background: rgba(255, 255, 255, 0.1);
-    padding: 6px;
-    border-radius: 16px;
-    margin-bottom: 24px;
-    backdrop-filter: blur(10px);
-    border: 1px solid rgba(255, 255, 255, 0.15);
-}
-
-.custom-tab {
-    flex: 1;
-    padding: 14px 24px;
-    font-family: 'Space Grotesk', sans-serif;
-    font-weight: 600;
-    font-size: 0.9375rem;
-    color: rgba(255, 255, 255, 0.6);
-    background: transparent;
-    border: none;
-    border-radius: 12px;
-    cursor: pointer;
-    transition: all 0.3s cubic-bezier(0.34, 1.56, 0.64, 1);
-    position: relative;
-    overflow: hidden;
-}
-
-.custom-tab:hover {
-    color: rgba(255, 255, 255, 0.9);
-    background: rgba(255, 255, 255, 0.05);
-}
-
-.custom-tab.active {
-    color: #fff;
-    background: linear-gradient(135deg, var(--accent-pink), var(--accent-purple));
-    box-shadow: 
-        0 4px 20px rgba(255, 45, 122, 0.35),
-        0 2px 8px rgba(124, 58, 237, 0.25),
-        inset 0 1px 0 rgba(255, 255, 255, 0.2);
-}
-
-.tab-content {
-    animation: tabFade 0.3s ease-out;
-}
-
-@keyframes tabFade {
-    from { opacity: 0; transform: translateX(20px); }
-    to { opacity: 1; transform: translateX(0); }
-}
-
-/* Preview Card - Dark paper texture */
-.preview-card {
-    background: rgba(20, 20, 30, 0.92);
-    border-radius: 24px;
-    padding: 48px;
-    box-shadow: 
-        0 20px 60px rgba(0, 0, 0, 0.4),
-        0 8px 24px rgba(0, 0, 0, 0.3),
-        inset 0 1px 0 rgba(255, 255, 255, 0.03);
-    backdrop-filter: blur(20px);
-    -webkit-backdrop-filter: blur(20px);
-    border: 1px solid rgba(124, 58, 237, 0.1);
-    position: relative;
-    overflow: hidden;
-}
-
-.preview-card::before {
-    content: '';
-    position: absolute;
-    top: 0;
-    left: 0;
-    right: 0;
-    bottom: 0;
-    background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 200 200' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='paper'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.03' numOctaves='5' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23paper)' opacity='0.03'/%3E%3C/svg%3E");
-    pointer-events: none;
-    z-index: 1;
-}
-
-.preview-content {
-    position: relative;
-    z-index: 2;
-    font-family: 'Space Grotesk', sans-serif;
-    font-size: 1rem;
-    line-height: 1.8;
-    color: rgba(255, 255, 255, 0.92);
-}
-
-.preview-content h1, .preview-content h2, .preview-content h3 {
-    font-family: 'Baloo 2', cursive;
-    font-weight: 700;
-    color: rgba(255, 255, 255, 0.98);
-    margin-top: 1.5em;
-    margin-bottom: 0.5em;
-}
-
-.preview-content h1 { font-size: 2rem; border-bottom: 3px solid var(--accent-pink); padding-bottom: 0.25em; }
-.preview-content h2 { font-size: 1.5rem; color: var(--accent-purple); }
-.preview-content h3 { font-size: 1.25rem; }
-
-.preview-content p { margin-bottom: 1em; }
-.preview-content code {
-    font-family: 'JetBrains Mono', 'Fira Code', monospace;
-    background: linear-gradient(135deg, rgba(124, 58, 237, 0.2), rgba(255, 45, 122, 0.2));
-    padding: 0.2em 0.5em;
-    border-radius: 6px;
-    font-size: 0.9em;
-    color: var(--accent-cyan);
-}
-.preview-content pre {
-    background: rgba(5, 5, 15, 0.9);
-    border-radius: 14px;
-    padding: 20px;
-    overflow-x: auto;
-    margin: 1.5em 0;
-    box-shadow: inset 0 2px 8px rgba(0,0,0,0.4);
-    border: 1px solid rgba(124, 58, 237, 0.15);
-}
-.preview-content pre code {
-    background: transparent;
-    padding: 0;
-    color: #e8e8f0;
-    font-size: 0.875rem;
-    line-height: 1.7;
-}
-.preview-content blockquote {
-    border-left: 4px solid var(--accent-pink);
-    padding-left: 20px;
-    margin: 1.5em 0;
-    color: rgba(255, 255, 255, 0.65);
-    font-style: italic;
-}
-.preview-content table {
-    width: 100%;
-    border-collapse: collapse;
-    margin: 1.5em 0;
-}
-.preview-content th, .preview-content td {
-    padding: 12px 16px;
-    text-align: left;
-    border-bottom: 1px solid rgba(124, 58, 237, 0.15);
-}
-.preview-content th {
-    font-weight: 600;
-    color: var(--accent-purple);
-    background: rgba(124, 58, 237, 0.1);
-}
-.preview-content img {
-    max-width: 100%;
-    border-radius: 12px;
-    box-shadow: 0 20px 60px rgba(0, 0, 0, 0.4);
-}
-.preview-content hr {
-    border: none;
-    height: 2px;
-    background: linear-gradient(90deg, transparent, var(--accent-pink), var(--accent-purple), transparent);
-    margin: 2em 0;
-    border-radius: 1px;
-}
-.preview-content .math-inline {
-    background: linear-gradient(135deg, rgba(0, 212, 255, 0.15), rgba(124, 58, 237, 0.15));
-    padding: 0.15em 0.4em;
-    border-radius: 4px;
-    font-family: 'JetBrains Mono', monospace;
-    color: var(--accent-cyan);
-}
-.preview-content .math-block {
-    background: linear-gradient(135deg, rgba(0, 212, 255, 0.08), rgba(124, 58, 237, 0.08));
-    border-radius: 12px;
-    padding: 16px 20px;
-    margin: 1.5em 0;
-    text-align: center;
-    font-family: 'JetBrains Mono', monospace;
-    color: var(--accent-cyan);
-    overflow-x: auto;
-    border: 1px solid rgba(0, 212, 255, 0.2);
-}
-
-/* Raw Code Card */
-.raw-card {
-    background: var(--bg-dark);
-    border-radius: 24px;
-    padding: 32px;
-    box-shadow: var(--shadow-hard);
-    border: 1px solid rgba(124, 58, 237, 0.2);
-    position: relative;
-    overflow: hidden;
-}
-
-.raw-card::before {
-    content: '';
-    position: absolute;
-    top: 0;
-    left: 0;
-    right: 0;
-    height: 2px;
-    background: linear-gradient(90deg, var(--accent-pink), var(--accent-purple), var(--accent-cyan), var(--accent-yellow));
-    background-size: 300% 100%;
-    animation: borderFlow 3s linear infinite;
-}
-
-.raw-header {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    margin-bottom: 20px;
-    padding-bottom: 16px;
-    border-bottom: 1px solid rgba(124, 58, 237, 0.15);
-}
-
-.raw-title {
-    font-family: 'Space Grotesk', sans-serif;
-    font-weight: 600;
-    font-size: 1rem;
-    color: rgba(255, 255, 255, 0.7);
-    display: flex;
-    align-items: center;
-    gap: 10px;
-}
-
-.raw-title::before {
-    content: '';
-    width: 10px;
-    height: 10px;
-    border-radius: 50%;
-    background: var(--accent-cyan);
-    box-shadow: 0 0 12px var(--accent-cyan);
-    animation: blink 2s ease-in-out infinite;
-}
-
-@keyframes blink {
-    0%, 100% { opacity: 1; }
-    50% { opacity: 0.4; }
-}
-
-.download-btn {
-    padding: 12px 24px;
-    font-family: 'Space Grotesk', sans-serif;
-    font-weight: 600;
-    font-size: 0.875rem;
-    color: #fff;
-    background: linear-gradient(135deg, var(--accent-cyan), var(--accent-purple));
-    border: none;
-    border-radius: 12px;
-    cursor: pointer;
-    transition: all 0.3s cubic-bezier(0.34, 1.56, 0.64, 1);
-    box-shadow: 0 4px 20px rgba(0, 212, 255, 0.35);
-}
-
-.download-btn:hover {
-    transform: translateY(-2px);
-    box-shadow: 0 8px 32px rgba(0, 212, 255, 0.5), 0 0 40px rgba(124, 58, 237, 0.3);
-}
-
-.raw-code {
-    font-family: 'JetBrains Mono', 'Fira Code', monospace;
-    font-size: 0.85rem;
-    line-height: 1.7;
-    color: #e8e8f0;
-    background: transparent;
-    border: none;
-    outline: none;
-    resize: none;
-    width: 100%;
-    min-height: 400px;
-    max-height: 60vh;
-    overflow: auto;
-}
-
-/* Syntax highlighting for raw code */
-.raw-code .token.comment { color: #6a6a8a; font-style: italic; }
-.raw-code .token.keyword { color: #ff6b9d; }
-.raw-code .token.string { color: #7cff7c; }
-.raw-code .token.function { color: #00d4ff; }
-.raw-code .token.number { color: #ffd600; }
-.raw-code .token.operator { color: #ff6b9d; }
-.raw-code .token.punctuation { color: #aaaacc; }
-.raw-code .token.tag { color: #ff6b9d; }
-.raw-code .token.attr-name { color: #00d4ff; }
-.raw-code .token.attr-value { color: #7cff7c; }
-.raw-code .token.math { color: #00d4ff; background: rgba(0, 212, 255, 0.1); padding: 0 4px; border-radius: 3px; }
-
-/* Logs */
-.logs-container {
-    margin-top: 40px;
-    animation: slideUp 0.6s cubic-bezier(0.34, 1.56, 0.64, 1) forwards;
-    animation-delay: 0.4s;
-    opacity: 0;
-    transform: translateY(30px);
-}
-
-.logs-header {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    margin-bottom: 16px;
-    padding: 0 4px;
-}
-
-.logs-title {
-    font-family: 'Space Grotesk', sans-serif;
-    font-weight: 600;
-    font-size: 1rem;
-    color: rgba(255, 255, 255, 0.7);
-}
-
-.logs-content {
-    background: rgba(10, 10, 15, 0.9);
-    border-radius: 16px;
-    padding: 20px;
-    max-height: 300px;
-    overflow: auto;
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 0.8rem;
-    line-height: 1.8;
-    color: #a0a0b8;
-    border: 1px solid rgba(124, 58, 237, 0.15);
-}
-
-.log-entry { padding: 4px 0; border-bottom: 1px solid rgba(255,255,255,0.02); }
-.log-entry:last-child { border-bottom: none; }
-.log-entry.info { color: #00d4ff; }
-.log-entry.success { color: #7cff7c; }
-.log-entry.warning { color: #ffd600; }
-.log-entry.error { color: #ff6b9d; }
-.log-entry .timestamp { color: #5a5a7a; margin-right: 12px; }
-
-/* Hide default Streamlit elements */
-#MainMenu { visibility: hidden; }
-footer { visibility: hidden; }
-header { visibility: hidden; }
-.stDeployButton { display: none !important; }
-[data-testid="stToolbar"] { display: none !important; }
-
-/* Scrollbar styling */
-::-webkit-scrollbar { width: 8px; height: 8px; }
-::-webkit-scrollbar-track { background: transparent; }
-::-webkit-scrollbar-thumb { background: linear-gradient(135deg, var(--accent-pink), var(--accent-purple)); border-radius: 4px; }
-::-webkit-scrollbar-thumb:hover { background: linear-gradient(135deg, var(--accent-purple), var(--accent-cyan)); }
-
-/* Reduced motion */
-@media (prefers-reduced-motion: reduce) {
-    *, *::before, *::after {
-        animation-duration: 0.01ms !important;
-        animation-iteration-count: 1 !important;
-        transition-duration: 0.01ms !important;
-    }
-}
-
-/* Mobile responsive */
-@media (max-width: 640px) {
-    .main-container { padding: 40px 16px 80px; }
-    .input-card { padding: 32px 24px; border-radius: 24px; }
-    .preview-card { padding: 32px 24px; border-radius: 20px; }
-    .raw-card { padding: 24px 20px; border-radius: 20px; }
-    .custom-tab { padding: 12px 16px; font-size: 0.875rem; }
-}
-</style>
-"""
-
-ARXIV_ID_PATTERN = re.compile(
-    r'(?:arxiv\.org/(?:abs|pdf)/)?(\d{4}\.\d{4,5}(?:v\d+)?|[a-z\-]+/\d{7}(?:v\d+)?)',
-    re.IGNORECASE
-)
-
-TEX_MAIN_CANDIDATES = ['main.tex', 'ms.tex', 'paper.tex', 'article.tex', 'root.tex', 'text.tex']
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
+# Accepts URLs from arxiv.org (abs/pdf/html/src) or ar5iv.org, arXiv: prefixes, or bare IDs.
+ARXIV_ID_PATTERN = re.compile(
+    r'(?:(?:https?://)?(?:www\.)?(?:export\.)?(?:arxiv\.org/(?:abs|pdf|html|src)|ar5iv\.org/(?:abs|html))/|arxiv:\s*)'
+    r'(\d{4}\.\d{4,5}(?:v\d+)?|[a-z\-]+(?:\.[a-z\-]+)?/\d{7}(?:v\d+)?)',
+    re.IGNORECASE,
+)
+BARE_ARXIV_ID_PATTERN = re.compile(
+    r'^(\d{4}\.\d{4,5}(?:v\d+)?|[a-z\-]+(?:\.[a-z\-]+)?/\d{7}(?:v\d+)?)$',
+    re.IGNORECASE,
+)
+
+TEX_MAIN_CANDIDATES = ['main.tex', 'ms.tex', 'paper.tex', 'article.tex', 'root.tex', 'text.tex']
+
+EXAMPLE_PAPERS = [
+    ("Attention", "1706.03762"),
+    ("LoRA", "2106.09685"),
+    ("DeepSeek-R1", "2501.12948"),
+]
+
 
 class ProcessLogger:
-    def __init__(self):
-        self.entries: List[Tuple[str, str]] = []
+    def __init__(self, on_log: Optional[Callable[[str, str], None]] = None):
+        self.entries: List[Tuple[str, str, str]] = []
+        self.on_log = on_log
 
     def log(self, message: str, level: str = "info"):
-        import time
         timestamp = time.strftime("%H:%M:%S")
         self.entries.append((level, message, timestamp))
         if level == "error":
@@ -864,54 +74,124 @@ class ProcessLogger:
             logger.warning(message)
         else:
             logger.info(message)
+        if self.on_log is not None:
+            try:
+                self.on_log(message, level)
+            except Exception:
+                pass
 
     def get_logs_html(self) -> str:
-        html = ""
+        rows = []
         for level, msg, ts in self.entries:
-            html += f'<div class="log-entry {level}"><span class="timestamp">[{ts}]</span>{msg}</div>'
-        return html
+            safe_level = html.escape(level)
+            safe_msg = html.escape(msg)
+            safe_ts = html.escape(ts)
+            rows.append(
+                f'<div class="log-entry {safe_level}">'
+                f'<span class="log-ts">[{safe_ts}]</span>'
+                f'<span class="log-lvl">{safe_level.upper()}</span>'
+                f'<span class="log-msg">{safe_msg}</span>'
+                f'</div>'
+            )
+        return "".join(rows)
 
 
 def extract_arxiv_id(input_str: str) -> Optional[str]:
-    input_str = input_str.strip()
-    match = ARXIV_ID_PATTERN.search(input_str)
+    if not input_str:
+        return None
+    cleaned = input_str.strip()
+    if not cleaned:
+        return None
+
+    # Strip common URL query/fragment suffixes and trailing .pdf
+    cleaned_no_query = cleaned.split('?', 1)[0].split('#', 1)[0].rstrip('/')
+    if cleaned_no_query.lower().endswith('.pdf'):
+        cleaned_no_query = cleaned_no_query[:-4]
+
+    match = ARXIV_ID_PATTERN.search(cleaned_no_query)
     if match:
         return match.group(1)
-    if re.match(r'^(\d{4}\.\d{4,5}(?:v\d+)?|[a-z\-]+/\d{7}(?:v\d+)?)$', input_str):
-        return input_str
+
+    bare_match = BARE_ARXIV_ID_PATTERN.match(cleaned_no_query)
+    if bare_match:
+        return bare_match.group(1)
+
     return None
 
 
-def download_file(url: str, dest_path: str, logger: ProcessLogger, timeout: int = 60) -> bool:
+def fetch_arxiv_metadata(arxiv_id: str) -> Optional[Dict[str, object]]:
+    """Fetch paper title, authors, and publication year from the arXiv Atom API."""
+    api_url = f"https://export.arxiv.org/api/query?id_list={arxiv_id}"
     try:
-        logger.log(f"Downloading: {url}")
+        resp = requests.get(api_url, timeout=5)
+        resp.raise_for_status()
+        root = ET.fromstring(resp.text)
+        ns = {'atom': 'http://www.w3.org/2005/Atom'}
+        entry = root.find('atom:entry', ns)
+        if entry is None:
+            return None
+
+        title_el = entry.find('atom:title', ns)
+        title = re.sub(r'\s+', ' ', title_el.text or '').strip() if title_el is not None else ""
+        if not title or title.lower() == "error":
+            return None
+
+        authors = []
+        for author_el in entry.findall('atom:author', ns):
+            name_el = author_el.find('atom:name', ns)
+            if name_el is not None and name_el.text:
+                authors.append(name_el.text.strip())
+
+        published_el = entry.find('atom:published', ns)
+        year = ""
+        if published_el is not None and published_el.text:
+            year = published_el.text.strip()[:4]
+
+        return {
+            "title": title,
+            "authors": authors,
+            "year": year,
+        }
+    except Exception:
+        return None
+
+
+def download_file(url: str, dest_path: str, process_logger: ProcessLogger, timeout: int = 60) -> bool:
+    try:
+        process_logger.log(f"Downloading: {url}")
         response = requests.get(url, stream=True, timeout=timeout)
         response.raise_for_status()
         with open(dest_path, 'wb') as f:
             for chunk in response.iter_content(chunk_size=8192):
                 f.write(chunk)
-        logger.log(f"Saved to: {dest_path}", "success")
+        process_logger.log("Download complete", "success")
         return True
     except requests.exceptions.HTTPError as e:
-        if e.response.status_code == 404:
-            logger.log(f"Not found (404): {url}", "warning")
+        if e.response is not None and e.response.status_code == 404:
+            process_logger.log(f"Not found (404): {url}", "warning")
         else:
-            logger.log(f"HTTP error: {e}", "error")
+            process_logger.log(f"HTTP error: {e}", "error")
         return False
     except Exception as e:
-        logger.log(f"Download failed: {e}", "error")
+        process_logger.log(f"Download failed: {e}", "error")
         return False
 
 
-def extract_archive(archive_path: str, extract_dir: str, logger: ProcessLogger) -> bool:
+def extract_archive(archive_path: str, extract_dir: str, process_logger: ProcessLogger) -> bool:
     try:
-        logger.log(f"Extracting archive: {archive_path}")
+        process_logger.log("Extracting source archive")
         if archive_path.endswith('.tar.gz') or archive_path.endswith('.tgz'):
             with tarfile.open(archive_path, 'r:gz') as tar:
-                tar.extractall(extract_dir)
+                try:
+                    tar.extractall(extract_dir, filter="data")
+                except TypeError:
+                    tar.extractall(extract_dir)
         elif archive_path.endswith('.tar'):
             with tarfile.open(archive_path, 'r') as tar:
-                tar.extractall(extract_dir)
+                try:
+                    tar.extractall(extract_dir, filter="data")
+                except TypeError:
+                    tar.extractall(extract_dir)
         elif archive_path.endswith('.gz'):
             import gzip
             with gzip.open(archive_path, 'rb') as f_in:
@@ -919,18 +199,18 @@ def extract_archive(archive_path: str, extract_dir: str, logger: ProcessLogger) 
                 with open(out_path, 'wb') as f_out:
                     shutil.copyfileobj(f_in, f_out)
         else:
-            logger.log(f"Unknown archive format: {archive_path}", "error")
+            process_logger.log(f"Unknown archive format: {archive_path}", "error")
             return False
-        logger.log(f"Extracted to: {extract_dir}", "success")
+        process_logger.log("Source archive extracted", "success")
         return True
     except Exception as e:
-        logger.log(f"Extraction failed: {e}", "error")
+        process_logger.log(f"Extraction failed: {e}", "error")
         return False
 
 
-def find_main_tex_file(tex_dir: str, logger: ProcessLogger) -> Optional[str]:
+def find_main_tex_file(tex_dir: str, process_logger: ProcessLogger) -> Optional[str]:
     tex_files = []
-    for root, dirs, files in os.walk(tex_dir):
+    for root, _, files in os.walk(tex_dir):
         for f in files:
             if f.endswith('.tex'):
                 full_path = os.path.join(root, f)
@@ -938,13 +218,13 @@ def find_main_tex_file(tex_dir: str, logger: ProcessLogger) -> Optional[str]:
                 tex_files.append((rel_path, full_path))
 
     if not tex_files:
-        logger.log("No .tex files found in source archive", "error")
+        process_logger.log("No .tex files found in source archive", "warning")
         return None
 
     for candidate in TEX_MAIN_CANDIDATES:
         for rel, full in tex_files:
             if rel == candidate or rel.endswith('/' + candidate):
-                logger.log(f"Found main TeX file (candidate): {rel}", "success")
+                process_logger.log(f"Found main TeX file: {rel}", "success")
                 return full
 
     for rel, full in tex_files:
@@ -952,17 +232,17 @@ def find_main_tex_file(tex_dir: str, logger: ProcessLogger) -> Optional[str]:
             with open(full, 'r', encoding='utf-8', errors='ignore') as f:
                 content = f.read(5000)
                 if r'\documentclass' in content:
-                    logger.log(f"Found main TeX file (documentclass): {rel}", "success")
+                    process_logger.log(f"Found main TeX file (documentclass): {rel}", "success")
                     return full
         except Exception:
             continue
 
     largest = max(tex_files, key=lambda x: os.path.getsize(x[1]))
-    logger.log(f"Using largest TeX file as main: {largest[0]}", "warning")
+    process_logger.log(f"Using largest TeX file as main: {largest[0]}", "warning")
     return largest[1]
 
 
-def resolve_inputs(main_tex_path: str, logger: ProcessLogger, visited: Optional[set] = None) -> str:
+def resolve_inputs(main_tex_path: str, process_logger: ProcessLogger, visited: Optional[set] = None) -> str:
     if visited is None:
         visited = set()
 
@@ -977,62 +257,77 @@ def resolve_inputs(main_tex_path: str, logger: ProcessLogger, visited: Optional[
         with open(main_tex_path, 'r', encoding='utf-8', errors='ignore') as f:
             content = f.read()
     except Exception as e:
-        logger.log(f"Failed to read {main_tex_path}: {e}", "error")
+        process_logger.log(f"Failed to read {main_tex_path}: {e}", "error")
         return ""
 
     input_pattern = re.compile(r'\\(?:input|include)\{([^}]+)\}')
 
     def replace_input(match):
-        included_file = match.group(1)
-        if not included_file.endswith('.tex'):
-            included_file += '.tex'
+        raw_ref = match.group(1).strip()
+        candidates = [raw_ref] if os.path.splitext(raw_ref)[1] else [raw_ref, f"{raw_ref}.tex"]
 
-        included_path = os.path.join(tex_dir, included_file)
-        if not os.path.exists(included_path):
-            for root, dirs, files in os.walk(tex_dir):
-                if included_file in files:
-                    included_path = os.path.join(root, included_file)
+        included_path = None
+        for cand in candidates:
+            direct = os.path.join(tex_dir, cand)
+            if os.path.isfile(direct):
+                included_path = direct
+                break
+
+        if included_path is None:
+            for cand in candidates:
+                basename = os.path.basename(cand)
+                for root, _, files in os.walk(tex_dir):
+                    if basename in files:
+                        included_path = os.path.join(root, basename)
+                        break
+                if included_path is not None:
                     break
 
-        if os.path.exists(included_path):
-            logger.log(f"Resolving \\input/{included_file}")
-            return resolve_inputs(included_path, logger, visited)
-        else:
-            logger.log(f"Included file not found: {included_file}", "warning")
-            return match.group(0)
+        if included_path and os.path.isfile(included_path):
+            process_logger.log(f"Resolving \\input{{{raw_ref}}}")
+            return resolve_inputs(included_path, process_logger, visited)
 
-    resolved = input_pattern.sub(replace_input, content)
-    return resolved
+        process_logger.log(f"Included file not found: {raw_ref}", "warning")
+        return match.group(0)
 
-
-def check_pandoc_available() -> bool:
-    if pypandoc:
-        try:
-            pypandoc.get_pandoc_version()
-            return True
-        except Exception:
-            pass
-    try:
-        subprocess.run(['pandoc', '--version'], capture_output=True, check=True)
-        return True
-    except Exception:
-        return False
+    return input_pattern.sub(replace_input, content)
 
 
-def convert_tex_to_markdown(tex_content: str, logger: ProcessLogger) -> Optional[str]:
-    logger.log("Converting LaTeX to Markdown via Pandoc")
+def _normalize_markdown_math(markdown: str) -> str:
+    """Normalize LaTeX math delimiters into pure Markdown $ / $$ delimiters."""
+    # Inline math \( ... \) -> $ ... $
+    markdown = re.sub(r'\\\((.*?)\\\)', lambda m: f"${m.group(1).strip()}$", markdown, flags=re.DOTALL)
+    # Display math \[ ... \] -> $$\n...\n$$
+    markdown = re.sub(r'\\\[(.*?)\\\]', lambda m: f"\n$$\n{m.group(1).strip()}\n$$\n", markdown, flags=re.DOTALL)
+    # Unwrap Pandoc-emitted $$\begin{env}...\end{env}$$ or standalone \begin{env}...\end{env}
+    for env in ('equation', 'align', 'gather'):
+        wrapped_pat = rf'\$\$\s*\\begin\{{{env}\*?\}}(.*?)\\end\{{{env}\*?\}}\s*\$\$'
+        markdown = re.sub(wrapped_pat, lambda m: f"\n$$\n{m.group(1).strip()}\n$$\n", markdown, flags=re.DOTALL)
+        bare_pat = rf'\\begin\{{{env}\*?\}}(.*?)\\end\{{{env}\*?\}}'
+        markdown = re.sub(bare_pat, lambda m: f"\n$$\n{m.group(1).strip()}\n$$\n", markdown, flags=re.DOTALL)
+    # Collapse excessive blank lines
+    markdown = re.sub(r'\n{3,}', '\n\n', markdown)
+    return markdown.strip() + '\n'
+
+
+def convert_tex_to_markdown(tex_content: str, process_logger: ProcessLogger) -> Optional[str]:
+    process_logger.log("Converting LaTeX to Markdown via Pandoc")
+    pandoc_format = (
+        "markdown"
+        "-simple_tables-multiline_tables-grid_tables"
+        "-raw_html-fenced_divs-native_divs-native_spans-bracketed_spans"
+        "-header_attributes-link_attributes"
+        "+pipe_tables+tex_math_dollars"
+    )
+    extra_args = ['--wrap=none', '--strip-comments']
+
     try:
         if pypandoc:
             output = pypandoc.convert_text(
                 tex_content,
-                'markdown',
+                pandoc_format,
                 format='latex',
-                extra_args=[
-                    '--wrap=none',
-                    '--mathml',
-                    '--strip-comments',
-                    '-V', 'geometry:margin=1in'
-                ]
+                extra_args=extra_args,
             )
         else:
             with tempfile.NamedTemporaryFile(mode='w', suffix='.tex', delete=False, encoding='utf-8') as f:
@@ -1040,52 +335,50 @@ def convert_tex_to_markdown(tex_content: str, logger: ProcessLogger) -> Optional
                 tex_file = f.name
             try:
                 result = subprocess.run(
-                    ['pandoc', tex_file, '-f', 'latex', '-t', 'markdown',
-                     '--wrap=none', '--mathml', '--strip-comments'],
-                    capture_output=True, text=True, timeout=120
+                    ['pandoc', tex_file, '-f', 'latex', '-t', pandoc_format, *extra_args],
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
                 )
                 if result.returncode != 0:
-                    logger.log(f"Pandoc error: {result.stderr}", "error")
+                    process_logger.log(f"Pandoc error: {result.stderr}", "error")
                     return None
                 output = result.stdout
             finally:
-                os.unlink(tex_file)
+                if os.path.exists(tex_file):
+                    os.unlink(tex_file)
 
-        output = re.sub(r'\\\((.*?)\\\)', r'<span class="math-inline">$\1$</span>', output)
-        output = re.sub(r'\\\[(.*?)\\\]', r'<div class="math-block">$$\1$$</div>', output, flags=re.DOTALL)
-        output = re.sub(r'\\begin\{equation\*\?\}(.*?)\\end\{equation\*\?\}', r'<div class="math-block">$$\1$$</div>', output, flags=re.DOTALL)
-        output = re.sub(r'\\begin\{align\*\?\}(.*?)\\end\{align\*\?\}', r'<div class="math-block">$$\1$$</div>', output, flags=re.DOTALL)
-        output = re.sub(r'\\begin\{gather\*\?\}(.*?)\\end\{gather\*\?\}', r'<div class="math-block">$$\1$$</div>', output, flags=re.DOTALL)
-
-        logger.log("LaTeX to Markdown conversion complete", "success")
-        return output
+        normalized = _normalize_markdown_math(output)
+        process_logger.log("LaTeX to Markdown conversion complete", "success")
+        return normalized
     except Exception as e:
-        logger.log(f"Pandoc conversion failed: {e}", "error")
+        process_logger.log(f"Pandoc conversion failed: {e}", "error")
         return None
 
 
-def convert_pdf_to_markdown(arxiv_id: str, logger: ProcessLogger) -> Optional[str]:
-    logger.log("Attempting PDF fallback conversion")
+def convert_pdf_to_markdown(arxiv_id: str, process_logger: ProcessLogger) -> Optional[str]:
+    process_logger.log("Attempting PDF fallback conversion")
     pdf_url = f"https://arxiv.org/pdf/{arxiv_id}.pdf"
 
     with tempfile.NamedTemporaryFile(suffix='.pdf', delete=False) as f:
         pdf_path = f.name
 
     try:
-        if not download_file(pdf_url, pdf_path, logger):
+        if not download_file(pdf_url, pdf_path, process_logger):
             return None
 
         if pymupdf4llm:
-            logger.log("Converting PDF to Markdown using pymupdf4llm")
+            process_logger.log("Converting PDF to Markdown using pymupdf4llm")
             try:
                 md_text = pymupdf4llm.to_markdown(pdf_path)
-                logger.log("PDF to Markdown conversion complete", "success")
-                return md_text
+                if md_text and md_text.strip():
+                    process_logger.log("PDF to Markdown conversion complete", "success")
+                    return md_text.strip() + '\n'
             except Exception as e:
-                logger.log(f"pymupdf4llm failed: {e}", "error")
+                process_logger.log(f"pymupdf4llm failed: {e}", "error")
 
         if fitz:
-            logger.log("Converting PDF to Markdown using PyMuPDF (fitz)")
+            process_logger.log("Converting PDF to Markdown using PyMuPDF")
             try:
                 doc = fitz.open(pdf_path)
                 md_parts = []
@@ -1093,240 +386,952 @@ def convert_pdf_to_markdown(arxiv_id: str, logger: ProcessLogger) -> Optional[st
                     page = doc[page_num]
                     text = page.get_text("text")
                     if text.strip():
-                        md_parts.append(f"## Page {page_num + 1}\n\n{text}")
+                        md_parts.append(f"## Page {page_num + 1}\n\n{text.strip()}")
                 doc.close()
-                logger.log("PDF to Markdown conversion complete", "success")
-                return "\n\n".join(md_parts)
+                if md_parts:
+                    process_logger.log("PDF to Markdown conversion complete", "success")
+                    return "\n\n".join(md_parts) + '\n'
             except Exception as e:
-                logger.log(f"PyMuPDF failed: {e}", "error")
+                process_logger.log(f"PyMuPDF failed: {e}", "error")
 
-        logger.log("No PDF conversion library available (need pymupdf4llm or PyMuPDF)", "error")
+        process_logger.log("No PDF conversion library available (need pymupdf4llm or PyMuPDF)", "error")
         return None
     finally:
         if os.path.exists(pdf_path):
             os.unlink(pdf_path)
 
 
-def process_arxiv(arxiv_id: str, logger: ProcessLogger) -> Tuple[Optional[str], bool]:
-    logger.log(f"Processing arXiv ID: {arxiv_id}")
+def process_arxiv(arxiv_id: str, process_logger: ProcessLogger) -> Tuple[Optional[str], bool]:
+    process_logger.log(f"Processing arXiv:{arxiv_id}")
 
     with tempfile.TemporaryDirectory() as tmpdir:
         src_url = f"https://arxiv.org/src/{arxiv_id}"
         archive_path = os.path.join(tmpdir, "source.tar.gz")
 
-        if download_file(src_url, archive_path, logger):
-            if extract_archive(archive_path, tmpdir, logger):
-                main_tex = find_main_tex_file(tmpdir, logger)
+        if download_file(src_url, archive_path, process_logger):
+            if extract_archive(archive_path, tmpdir, process_logger):
+                main_tex = find_main_tex_file(tmpdir, process_logger)
                 if main_tex:
-                    logger.log("Resolving \\input and \\include commands")
-                    full_tex = resolve_inputs(main_tex, logger)
+                    process_logger.log("Resolving \\input and \\include commands")
+                    full_tex = resolve_inputs(main_tex, process_logger)
                     if full_tex.strip():
-                        markdown = convert_tex_to_markdown(full_tex, logger)
+                        markdown = convert_tex_to_markdown(full_tex, process_logger)
                         if markdown:
                             return markdown, True
 
-    logger.log("TeX source unavailable or conversion failed, trying PDF fallback", "warning")
-    markdown = convert_pdf_to_markdown(arxiv_id, logger)
+    process_logger.log("TeX source unavailable or conversion failed — trying PDF fallback", "warning")
+    markdown = convert_pdf_to_markdown(arxiv_id, process_logger)
     if markdown:
         return markdown, False
 
     return None, False
 
 
-def create_download_link(markdown: str, filename: str) -> str:
-    b64 = base64.b64encode(markdown.encode()).decode()
-    return f'<a href="data:text/markdown;base64,{b64}" download="{filename}" class="download-btn">💾 Download .md</a>'
+def compute_markdown_stats(markdown: str) -> Dict[str, str]:
+    words = len(markdown.split())
+    tokens = max(1, round(len(markdown) / 4))
+    size_bytes = len(markdown.encode('utf-8'))
+    if size_bytes >= 1024 * 1024:
+        size_label = f"{size_bytes / (1024 * 1024):.1f} MB"
+    elif size_bytes >= 1024:
+        size_label = f"{size_bytes / 1024:.1f} KB"
+    else:
+        size_label = f"{size_bytes} B"
+    return {
+        "words": f"{words:,}",
+        "tokens": f"~{tokens:,}",
+        "size": size_label,
+    }
 
 
-# Floating background shapes HTML
-AMBIENT_BG = """
-<div class="ambient-orbs">
-    <div class="ambient-orb" style="--orb-color:#ff2d7a; width:400px; height:400px; top:-50px; left:-50px; animation-delay:0s;"></div>
-    <div class="ambient-orb" style="--orb-color:#7c3aed; width:350px; height:350px; top:20%; right:-80px; animation-delay:-10s;"></div>
-    <div class="ambient-orb" style="--orb-color:#00d4ff; width:300px; height:300px; bottom:10%; left:10%; animation-delay:-20s;"></div>
-    <div class="ambient-orb" style="--orb-color:#ffd600; width:250px; height:250px; top:40%; right:15%; animation-delay:-5s;"></div>
-</div>
-<div class="grain-overlay"></div>
+def inject_styles(compact_top: bool):
+    top_pad = "1.25rem" if compact_top else "3.25rem"
+    css = f"""
 <style>
-.ambient-orb {
-    background: var(--orb-color);
-}
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&family=Newsreader:ital,opsz,wght@0,6..72,500;0,6..72,600;0,6..72,700;1,6..72,500&display=swap');
+
+:root {{
+    --bg: #FAF9F6;
+    --surface: #FFFFFF;
+    --surface-muted: #F2EFEA;
+    --border: #E5E1D8;
+    --border-strong: #D6D0C4;
+    --text: #1C1917;
+    --text-secondary: #57534E;
+    --text-muted: #78716C;
+    --crimson: #B31B1B;
+    --crimson-hover: #961515;
+    --crimson-soft: rgba(179, 27, 27, 0.08);
+    --green-bg: #ECFDF5;
+    --green-text: #065F46;
+    --green-border: #A7F3D0;
+    --amber-bg: #FFFBEB;
+    --amber-text: #92400E;
+    --amber-border: #FDE68A;
+}}
+
+html, body, [data-testid="stAppViewContainer"] {{
+    background-color: var(--bg);
+    color: var(--text);
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+}}
+
+/* Hide default Streamlit chrome cleanly without leaving top gaps */
+header[data-testid="stHeader"] {{
+    height: 0 !important;
+    min-height: 0 !important;
+    visibility: hidden !important;
+}}
+#MainMenu, footer, [data-testid="stToolbar"], [data-testid="stDecoration"], .stDeployButton {{
+    display: none !important;
+}}
+
+/* Collapse zero-height helper and style-only containers so they create no gaps */
+div[data-testid="stElementContainer"]:has(> div.stMarkdown style) {{
+    display: none !important;
+}}
+div[data-testid="stElementContainer"]:has(iframe[height="0"]),
+.st-key-autofocus_helper {{
+    position: fixed !important;
+    width: 0 !important;
+    height: 0 !important;
+    overflow: hidden !important;
+    opacity: 0 !important;
+    pointer-events: none !important;
+}}
+
+/* Centered editorial container */
+.stMainBlockContainer {{
+    max-width: 860px !important;
+    padding: {top_pad} 1.5rem 4rem !important;
+}}
+
+/* Landing hero */
+.hero-wrap {{
+    text-align: center;
+    margin-bottom: 1.5rem;
+}}
+.brand-pill {{
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 12px 5px 6px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    font-size: 0.8125rem;
+    font-weight: 600;
+    color: var(--text-secondary);
+    margin-bottom: 1rem;
+    box-shadow: 0 1px 3px rgba(28, 25, 23, 0.04);
+}}
+.brand-badge {{
+    background: var(--crimson);
+    color: #FFFFFF;
+    padding: 2px 9px;
+    border-radius: 999px;
+    font-family: 'Newsreader', Georgia, serif;
+    font-weight: 700;
+    font-size: 0.85rem;
+    letter-spacing: 0.01em;
+}}
+.hero-title {{
+    font-family: 'Newsreader', Georgia, serif;
+    font-size: clamp(2rem, 4.4vw, 2.85rem);
+    font-weight: 600;
+    line-height: 1.12;
+    letter-spacing: -0.02em;
+    color: var(--text);
+    margin: 0 0 0.65rem 0;
+}}
+.hero-subtitle {{
+    font-size: 1.03rem;
+    line-height: 1.55;
+    color: var(--text-secondary);
+    max-width: 560px;
+    margin: 0 auto !important;
+    text-align: center !important;
+}}
+
+/* Compact top bar when results are shown */
+.compact-topbar {{
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 0.5rem;
+}}
+.compact-brand {{
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-family: 'Newsreader', Georgia, serif;
+    font-size: 1.25rem;
+    font-weight: 700;
+    color: var(--text);
+    letter-spacing: -0.01em;
+}}
+.compact-brand-badge {{
+    background: var(--crimson);
+    color: #FFFFFF;
+    padding: 2px 9px;
+    border-radius: 7px;
+    font-size: 0.9rem;
+    font-weight: 700;
+}}
+.compact-tagline {{
+    font-size: 0.82rem;
+    color: var(--text-muted);
+}}
+
+/* Focal URL Input Card */
+.st-key-url_card {{
+    background: var(--surface) !important;
+    border: 1.5px solid var(--border-strong) !important;
+    border-radius: 16px !important;
+    padding: 1.25rem 1.35rem 1.15rem !important;
+    box-shadow: 0 12px 32px rgba(28, 25, 23, 0.06), 0 2px 6px rgba(28, 25, 23, 0.04) !important;
+    transition: border-color 0.16s ease, box-shadow 0.16s ease !important;
+}}
+.st-key-url_card:focus-within {{
+    border-color: var(--crimson) !important;
+    box-shadow: 0 0 0 4px rgba(179, 27, 27, 0.11), 0 12px 32px rgba(28, 25, 23, 0.07) !important;
+}}
+.st-key-url_card [data-testid="stForm"] {{
+    border: none !important;
+    padding: 0 !important;
+}}
+.st-key-url_card [data-testid="InputInstructions"] {{
+    display: none !important;
+}}
+.st-key-url_card [data-testid="stTextInput"] > div > div {{
+    background-color: var(--bg) !important;
+    border: 1px solid var(--border) !important;
+    border-radius: 10px !important;
+    min-height: 50px !important;
+    transition: background-color 0.15s ease, border-color 0.15s ease !important;
+}}
+.st-key-url_card [data-testid="stTextInput"] > div > div:focus-within {{
+    background-color: var(--surface) !important;
+    border-color: var(--crimson) !important;
+}}
+.st-key-url_card [data-testid="stTextInput"] input {{
+    font-family: 'Inter', sans-serif !important;
+    font-size: 1rem !important;
+    color: var(--text) !important;
+    height: 48px !important;
+    padding: 0 14px !important;
+}}
+.st-key-url_card [data-testid="stTextInput"] input::placeholder {{
+    color: #8A847C !important;
+}}
+
+/* Primary Convert & Download buttons */
+.st-key-url_card button[kind="primaryFormSubmit"],
+.st-key-url_card button[kind="primary"],
+.st-key-result_header button[kind="primary"],
+button[data-testid="stBaseButton-primaryFormSubmit"],
+button[data-testid="stBaseButton-primary"] {{
+    background-color: var(--crimson) !important;
+    border-color: var(--crimson) !important;
+    color: #FFFFFF !important;
+    font-weight: 600 !important;
+    border-radius: 10px !important;
+    transition: background-color 0.15s ease, transform 0.1s ease, box-shadow 0.15s ease !important;
+    box-shadow: 0 2px 6px rgba(179, 27, 27, 0.22) !important;
+}}
+.st-key-url_card button[data-testid="stBaseButton-primaryFormSubmit"] {{
+    min-height: 50px !important;
+    font-size: 0.98rem !important;
+}}
+button[data-testid="stBaseButton-primaryFormSubmit"]:hover,
+button[data-testid="stBaseButton-primary"]:hover {{
+    background-color: var(--crimson-hover) !important;
+    border-color: var(--crimson-hover) !important;
+    color: #FFFFFF !important;
+}}
+button[data-testid="stBaseButton-primaryFormSubmit"]:active,
+button[data-testid="stBaseButton-primary"]:active {{
+    transform: translateY(1px);
+}}
+
+.url-hint {{
+    display: block;
+    font-size: 0.8rem;
+    line-height: 1.5;
+    color: var(--text-muted);
+    margin: 0.55rem 0 0 0.15rem;
+}}
+.url-hint code {{
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 0.76rem;
+    background: var(--surface-muted);
+    color: var(--text-secondary);
+    padding: 1px 6px;
+    border-radius: 5px;
+}}
+
+/* Example chips row */
+.examples-caption {{
+    text-align: center;
+    font-size: 0.8rem;
+    font-weight: 500;
+    color: var(--text-muted);
+    margin: 0.85rem 0 0.25rem 0;
+}}
+.st-key-examples_row button[data-testid="stBaseButton-secondary"] {{
+    background: var(--surface) !important;
+    border: 1px solid var(--border) !important;
+    border-radius: 999px !important;
+    color: var(--text-secondary) !important;
+    font-size: 0.82rem !important;
+    font-weight: 500 !important;
+    padding: 0.38rem 0.85rem !important;
+    min-height: 36px !important;
+    box-shadow: 0 1px 2px rgba(28, 25, 23, 0.03) !important;
+}}
+.st-key-examples_row button[data-testid="stBaseButton-secondary"]:hover {{
+    border-color: var(--crimson) !important;
+    color: var(--crimson) !important;
+    background: #FFF9F9 !important;
+}}
+
+/* Subtle 3-column feature strip on landing */
+.features-grid {{
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 14px;
+    margin-top: 2rem;
+}}
+.feature-item {{
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 1rem 1.05rem;
+}}
+.feature-title {{
+    font-size: 0.88rem;
+    font-weight: 600;
+    color: var(--text);
+    margin: 0 0 0.25rem 0;
+}}
+.feature-desc {{
+    font-size: 0.81rem;
+    line-height: 1.48;
+    color: var(--text-secondary);
+    margin: 0;
+}}
+
+/* Result Header Card */
+.st-key-result_header {{
+    background: var(--surface) !important;
+    border: 1px solid var(--border) !important;
+    border-radius: 14px !important;
+    padding: 1.25rem 1.4rem !important;
+    box-shadow: 0 2px 10px rgba(28, 25, 23, 0.04) !important;
+}}
+.paper-title {{
+    font-family: 'Newsreader', Georgia, serif;
+    font-size: 1.45rem;
+    font-weight: 600;
+    line-height: 1.25;
+    color: var(--text);
+    margin: 0 0 0.35rem 0;
+}}
+.paper-authors {{
+    font-size: 0.875rem;
+    color: var(--text-secondary);
+    margin: 0 0 0.75rem 0;
+    line-height: 1.45;
+}}
+.meta-pills {{
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 0.25rem;
+}}
+.pill {{
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 10px;
+    border-radius: 999px;
+    font-size: 0.78rem;
+    font-weight: 500;
+    border: 1px solid var(--border);
+    background: var(--surface-muted);
+    color: var(--text-secondary);
+}}
+.pill.tex {{
+    background: var(--green-bg);
+    color: var(--green-text);
+    border-color: var(--green-border);
+}}
+.pill.pdf {{
+    background: var(--amber-bg);
+    color: var(--amber-text);
+    border-color: var(--amber-border);
+}}
+.pill-link {{
+    text-decoration: none !important;
+    color: var(--crimson) !important;
+    background: var(--crimson-soft);
+    border-color: rgba(179, 27, 27, 0.22);
+    font-family: 'JetBrains Mono', monospace;
+}}
+.pill-link:hover {{
+    background: rgba(179, 27, 27, 0.14);
+}}
+
+/* Secondary buttons in result header */
+.st-key-result_header button[data-testid="stBaseButton-secondary"] {{
+    background: var(--surface) !important;
+    border: 1px solid var(--border-strong) !important;
+    color: var(--text) !important;
+    border-radius: 10px !important;
+    font-weight: 500 !important;
+    min-height: 40px !important;
+}}
+.st-key-result_header button[data-testid="stBaseButton-secondary"]:hover {{
+    border-color: var(--text-secondary) !important;
+    background: var(--surface-muted) !important;
+}}
+.st-key-result_header button[data-testid="stBaseButton-primary"] {{
+    min-height: 40px !important;
+}}
+
+/* Tabs styling */
+[data-testid="stTabs"] [role="tablist"] {{
+    gap: 1.25rem;
+    border-bottom: 1px solid var(--border);
+}}
+[data-testid="stTabs"] button[role="tab"] {{
+    font-family: 'Inter', sans-serif !important;
+    font-size: 0.92rem !important;
+    font-weight: 500 !important;
+    color: var(--text-secondary) !important;
+    padding: 0.6rem 0.2rem !important;
+}}
+[data-testid="stTabs"] button[role="tab"][aria-selected="true"] {{
+    color: var(--crimson) !important;
+    font-weight: 600 !important;
+}}
+
+/* Preview Document Sheet */
+.st-key-preview_card {{
+    background: var(--surface) !important;
+    border: 1px solid var(--border) !important;
+    border-radius: 14px !important;
+    padding: 2rem 2.25rem !important;
+    box-shadow: 0 2px 12px rgba(28, 25, 23, 0.03) !important;
+}}
+.st-key-preview_card h1,
+.st-key-preview_card h2,
+.st-key-preview_card h3 {{
+    font-family: 'Newsreader', Georgia, serif !important;
+    color: var(--text) !important;
+    letter-spacing: -0.01em;
+}}
+.st-key-preview_card h1 {{
+    font-size: 1.75rem !important;
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 0.35rem;
+}}
+.st-key-preview_card h2 {{
+    font-size: 1.35rem !important;
+    margin-top: 1.6rem !important;
+}}
+.st-key-preview_card p,
+.st-key-preview_card li {{
+    font-size: 0.98rem !important;
+    line-height: 1.72 !important;
+    color: #292524 !important;
+}}
+.st-key-preview_card blockquote {{
+    border-left: 3px solid var(--crimson) !important;
+    background: var(--bg);
+    padding: 0.6rem 1rem !important;
+    color: var(--text-secondary) !important;
+    border-radius: 0 8px 8px 0;
+}}
+.st-key-preview_card table {{
+    font-size: 0.9rem !important;
+}}
+
+/* Conversion log panel */
+.logs-box {{
+    background: #1C1917;
+    color: #E7E5E4;
+    border-radius: 12px;
+    padding: 1rem 1.15rem;
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 0.8rem;
+    line-height: 1.65;
+    max-height: 440px;
+    overflow-y: auto;
+    border: 1px solid #292524;
+}}
+.log-entry {{
+    display: flex;
+    gap: 10px;
+    padding: 3px 0;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+}}
+.log-entry:last-child {{
+    border-bottom: none;
+}}
+.log-ts {{
+    color: #A8A29E;
+    flex-shrink: 0;
+}}
+.log-lvl {{
+    font-weight: 600;
+    width: 62px;
+    flex-shrink: 0;
+}}
+.log-entry.info .log-lvl {{ color: #60A5FA; }}
+.log-entry.success .log-lvl {{ color: #34D399; }}
+.log-entry.warning .log-lvl {{ color: #FBBF24; }}
+.log-entry.error .log-lvl {{ color: #F87171; }}
+.log-msg {{
+    color: #F5F5F4;
+    word-break: break-word;
+}}
+
+@media (max-width: 640px) {{
+    .stMainBlockContainer {{
+        padding: 1.25rem 0.9rem 3rem !important;
+    }}
+    .features-grid {{
+        grid-template-columns: 1fr;
+    }}
+    .st-key-preview_card {{
+        padding: 1.25rem 1.1rem !important;
+    }}
+}}
 </style>
 """
+    st.markdown(css, unsafe_allow_html=True)
+
+
+def render_copy_button(markdown_text: str):
+    """Render a self-contained, theme-matched Copy Markdown button."""
+    payload = json.dumps(markdown_text).replace("</", "<\\/")
+    html_snippet = f"""
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8" />
+<style>
+  html, body {{
+    margin: 0;
+    padding: 0;
+    background: transparent;
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+  }}
+  #copy-btn {{
+    width: 100%;
+    height: 40px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    background: #FFFFFF;
+    color: #1C1917;
+    border: 1px solid #D6D0C4;
+    border-radius: 10px;
+    font-family: inherit;
+    font-size: 14px;
+    font-weight: 500;
+    cursor: pointer;
+    box-sizing: border-box;
+    transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+  }}
+  #copy-btn:hover {{
+    background: #F2EFEA;
+    border-color: #78716C;
+  }}
+  #copy-btn.copied {{
+    background: #ECFDF5;
+    border-color: #A7F3D0;
+    color: #065F46;
+  }}
+</style>
+</head>
+<body>
+  <button id="copy-btn" type="button" onclick="copyMd()">
+    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+    </svg>
+    <span id="copy-label">Copy Markdown</span>
+  </button>
+  <script>
+    const MD_TEXT = {payload};
+    async function copyMd() {{
+      const btn = document.getElementById('copy-btn');
+      const lbl = document.getElementById('copy-label');
+      let ok = false;
+      try {{
+        if (navigator.clipboard && window.isSecureContext) {{
+          await navigator.clipboard.writeText(MD_TEXT);
+          ok = true;
+        }}
+      }} catch (e) {{}}
+      if (!ok) {{
+        const ta = document.createElement('textarea');
+        ta.value = MD_TEXT;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        try {{ ok = document.execCommand('copy'); }} catch (e) {{}}
+        document.body.removeChild(ta);
+      }}
+      if (ok) {{
+        btn.classList.add('copied');
+        lbl.textContent = '✓ Copied!';
+        setTimeout(() => {{
+          btn.classList.remove('copied');
+          lbl.textContent = 'Copy Markdown';
+        }}, 2000);
+      }}
+    }}
+  </script>
+</body>
+</html>
+"""
+    if hasattr(st, "iframe"):
+        st.iframe(html_snippet, height=42)
+    else:
+        import streamlit.components.v1 as components
+        components.html(html_snippet, height=42)
+
+
+def inject_autofocus():
+    """Focus the main arXiv URL input box on initial load."""
+    focus_script = """
+        <script>
+        (function() {
+            function focusInput() {
+                try {
+                    const doc = window.parent ? window.parent.document : document;
+                    const input = doc.querySelector('input[aria-label="arXiv URL or paper ID"]');
+                    if (input && doc.activeElement !== input && !input.value) {
+                        input.focus();
+                    }
+                } catch (e) {}
+            }
+            setTimeout(focusInput, 120);
+        })();
+        </script>
+        """
+    with st.container(key="autofocus_helper"):
+        if hasattr(st, "iframe"):
+            st.iframe(focus_script, height=1)
+        else:
+            import streamlit.components.v1 as components
+            components.html(focus_script, height=0)
+
+
+def _init_state():
+    defaults = {
+        "result_markdown": None,
+        "used_fallback": False,
+        "process_logger": ProcessLogger(),
+        "arxiv_id": "",
+        "paper_meta": None,
+        "error_message": None,
+        "trigger_convert": False,
+        "pending_input": None,
+        "query_bootstrapped": False,
+    }
+    for k, v in defaults.items():
+        if k not in st.session_state:
+            st.session_state[k] = v
+
+    # Support deep-linking via ?id=1706.03762
+    if not st.session_state.query_bootstrapped:
+        st.session_state.query_bootstrapped = True
+        qp_id = st.query_params.get("id")
+        if qp_id and st.session_state.result_markdown is None and not st.session_state.trigger_convert:
+            parsed = extract_arxiv_id(str(qp_id))
+            if parsed:
+                st.session_state.pending_input = parsed
+                st.session_state.arxiv_id = parsed
+                st.session_state.trigger_convert = True
+
+
+def _start_conversion(raw_input: str):
+    parsed = extract_arxiv_id(raw_input)
+    if not parsed:
+        st.session_state.error_message = (
+            "Could not recognize an arXiv ID or URL. "
+            "Try a link like https://arxiv.org/abs/1706.03762 or an ID like 1706.03762."
+        )
+        return
+    st.session_state.error_message = None
+    st.session_state.arxiv_id = parsed
+    st.session_state.pending_input = raw_input.strip()
+    st.session_state.trigger_convert = True
+    st.rerun()
+
+
+def _reset_to_home():
+    st.session_state.result_markdown = None
+    st.session_state.used_fallback = False
+    st.session_state.process_logger = ProcessLogger()
+    st.session_state.arxiv_id = ""
+    st.session_state.paper_meta = None
+    st.session_state.error_message = None
+    st.session_state.trigger_convert = False
+    st.session_state.pending_input = ""
+    if "id" in st.query_params:
+        del st.query_params["id"]
+    st.rerun()
+
+
+def render_url_card(is_landing: bool):
+    # Apply pending value to widget key before instantiation
+    if st.session_state.pending_input is not None:
+        st.session_state.arxiv_input = st.session_state.pending_input
+        st.session_state.pending_input = None
+
+    with st.container(key="url_card"):
+        with st.form("convert_form", clear_on_submit=False, border=False):
+            col_in, col_btn = st.columns([4.2, 1.3], vertical_alignment="center", gap="small")
+            with col_in:
+                user_input = st.text_input(
+                    "arXiv URL or paper ID",
+                    placeholder="Paste arXiv URL or ID — e.g. 1706.03762 or arxiv.org/abs/2301.12345",
+                    label_visibility="collapsed",
+                    key="arxiv_input",
+                )
+            with col_btn:
+                submitted = st.form_submit_button(
+                    "Convert →",
+                    type="primary",
+                    width="stretch",
+                )
+
+        if is_landing:
+            st.markdown(
+                '<div class="url-hint">'
+                'Supports <code>arxiv.org/abs/…</code>, <code>/pdf/…</code>, <code>/html/…</code>, '
+                'or bare IDs · Press <strong>Enter</strong> to convert'
+                '</div>',
+                unsafe_allow_html=True,
+            )
+
+    if submitted:
+        if not user_input or not user_input.strip():
+            st.session_state.error_message = "Please paste an arXiv URL or paper ID first."
+            st.rerun()
+        else:
+            _start_conversion(user_input)
+
+
+def run_conversion():
+    arxiv_id = st.session_state.arxiv_id
+    st.session_state.error_message = None
+
+    with st.status(f"Converting arXiv:{arxiv_id}…", expanded=True) as status:
+        log_slot = st.empty()
+        rendered_lines: List[str] = []
+
+        def on_log(msg: str, level: str):
+            prefix = {"success": "✓", "warning": "⚠", "error": "✕"}.get(level, "·")
+            rendered_lines.append(f"`{prefix}` {msg}")
+            log_slot.markdown("\n\n".join(rendered_lines[-6:]))
+
+        proc_logger = ProcessLogger(on_log=on_log)
+        proc_logger.log(f"Fetching metadata for arXiv:{arxiv_id}")
+        meta = fetch_arxiv_metadata(arxiv_id)
+        if meta:
+            proc_logger.log(f"Found paper: {meta['title']}", "success")
+
+        markdown, used_tex = process_arxiv(arxiv_id, proc_logger)
+        st.session_state.process_logger = proc_logger
+        st.session_state.paper_meta = meta
+        st.session_state.trigger_convert = False
+
+        if markdown:
+            st.session_state.result_markdown = markdown
+            st.session_state.used_fallback = not used_tex
+            st.query_params["id"] = arxiv_id
+            status.update(label=f"Converted arXiv:{arxiv_id}", state="complete", expanded=False)
+            st.rerun()
+        else:
+            st.session_state.result_markdown = None
+            st.session_state.error_message = (
+                f"Could not convert arXiv:{arxiv_id}. Both LaTeX source and PDF fallback failed — "
+                "check that the paper ID exists and try again."
+            )
+            status.update(label=f"Failed to convert arXiv:{arxiv_id}", state="error", expanded=True)
+            st.rerun()
+
+
+def render_results():
+    markdown = st.session_state.result_markdown
+    arxiv_id = st.session_state.arxiv_id
+    meta = st.session_state.paper_meta
+    proc_logger = st.session_state.process_logger
+    stats = compute_markdown_stats(markdown)
+
+    with st.container(key="result_header"):
+        title = meta["title"] if meta and meta.get("title") else f"arXiv:{arxiv_id}"
+        st.markdown(f'<h2 class="paper-title">{html.escape(str(title))}</h2>', unsafe_allow_html=True)
+
+        if meta and meta.get("authors"):
+            authors: List[str] = meta["authors"]  # type: ignore[assignment]
+            if len(authors) > 5:
+                author_str = ", ".join(authors[:5]) + f", +{len(authors) - 5} more"
+            else:
+                author_str = ", ".join(authors)
+            year = f" ({meta['year']})" if meta.get("year") else ""
+            st.markdown(
+                f'<p class="paper-authors">{html.escape(author_str)}{html.escape(year)}</p>',
+                unsafe_allow_html=True,
+            )
+
+        if st.session_state.used_fallback:
+            source_pill = '<span class="pill pdf">PDF fallback</span>'
+        else:
+            source_pill = '<span class="pill tex">✓ Converted from TeX source</span>'
+
+        safe_id = html.escape(arxiv_id)
+        abs_url = f"https://arxiv.org/abs/{safe_id}"
+        pills_html = (
+            f'<div class="meta-pills">'
+            f'{source_pill}'
+            f'<span class="pill">{stats["words"]} words</span>'
+            f'<span class="pill">{stats["tokens"]} tokens</span>'
+            f'<span class="pill">{stats["size"]}</span>'
+            f'<a class="pill pill-link" href="{abs_url}" target="_blank" rel="noopener noreferrer">'
+            f'arXiv:{safe_id} ↗</a>'
+            f'</div>'
+        )
+        st.markdown(pills_html, unsafe_allow_html=True)
+
+        col_copy, col_dl, col_reset = st.columns([1.4, 1.4, 1.0], gap="small")
+        with col_copy:
+            render_copy_button(markdown)
+        with col_dl:
+            file_slug = arxiv_id.replace('/', '_')
+            st.download_button(
+                "Download .md",
+                data=markdown,
+                file_name=f"arxiv-{file_slug}.md",
+                mime="text/markdown",
+                type="primary",
+                width="stretch",
+            )
+        with col_reset:
+            if st.button("Reset", type="secondary", width="stretch"):
+                _reset_to_home()
+
+    tab_preview, tab_raw, tab_logs = st.tabs(["Preview", "Raw Markdown", "Conversion Log"])
+
+    with tab_preview:
+        with st.container(key="preview_card"):
+            st.markdown(markdown)
+
+    with tab_raw:
+        st.code(markdown, language="markdown", wrap_lines=True, height=580)
+
+    with tab_logs:
+        logs_html = proc_logger.get_logs_html()
+        if logs_html:
+            st.markdown(f'<div class="logs-box">{logs_html}</div>', unsafe_allow_html=True)
+        else:
+            st.info("No log entries recorded.")
 
 
 def main():
-    st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
-    st.markdown(AMBIENT_BG, unsafe_allow_html=True)
+    _init_state()
 
-    # Initialize session state
-    if 'result_markdown' not in st.session_state:
-        st.session_state.result_markdown = None
-    if 'used_fallback' not in st.session_state:
-        st.session_state.used_fallback = False
-    if 'process_logger' not in st.session_state:
-        st.session_state.process_logger = ProcessLogger()
-    if 'arxiv_id' not in st.session_state:
-        st.session_state.arxiv_id = ""
-    if 'processing' not in st.session_state:
-        st.session_state.processing = False
-    if 'active_tab' not in st.session_state:
-        st.session_state.active_tab = "preview"
+    is_landing = (
+        st.session_state.result_markdown is None
+        and not st.session_state.trigger_convert
+    )
+    inject_styles(compact_top=not is_landing)
 
-    # Header
-    st.markdown("""
-    <div class="main-container">
-        <div class="header">
-            <h1 class="header-title">arXiv 📄 Markdown</h1>
-            <p class="header-subtitle">Convert arxiv to markdown</p>
-        </div>
-    </div>
-    """, unsafe_allow_html=True)
-
-    # Main content container
-    with st.container():
-        st.markdown('<div class="main-container">', unsafe_allow_html=True)
-        
-        # Input Card
-        st.markdown('<div class="input-card">', unsafe_allow_html=True)
-        
-        if not st.session_state.processing and st.session_state.result_markdown is None:
-            # Input form
-            with st.form(key="convert_form", clear_on_submit=False):
-                st.markdown('<div class="input-wrapper">', unsafe_allow_html=True)
-                st.markdown('<label class="input-label">arXiv ID or URL</label>', unsafe_allow_html=True)
-                
-                user_input = st.text_input(
-                    "",
-                    value=st.session_state.arxiv_id,
-                    placeholder="Paste arXiv ID (e.g., 2301.12345) or URL here...",
-                    label_visibility="collapsed",
-                    key="arxiv_input"
-                )
-                st.markdown('</div>', unsafe_allow_html=True)
-                
-                col1, col2, col3 = st.columns([1, 2, 1])
-                with col2:
-                    submitted = st.form_submit_button(
-                        "Convert!",
-                        type="primary",
-                        use_container_width=True
-                    )
-            
-            if submitted and user_input:
-                arxiv_id = extract_arxiv_id(user_input)
-                if not arxiv_id:
-                    st.error("Invalid arXiv ID or URL. Please check your input.")
-                else:
-                    st.session_state.arxiv_id = arxiv_id
-                    st.session_state.process_logger = ProcessLogger()
-                    st.session_state.processing = True
-                    st.rerun()
-        
-        elif st.session_state.processing:
-            # Processing spinner
-            logger = st.session_state.process_logger
-            latest_log = logger.entries[-1][1] if logger.entries else "Initializing..."
-            
-            st.markdown(f"""
-            <div class="processing-container">
-                <div class="orbit-spinner">
-                    <div class="orbit-ring"></div>
-                    <div class="orbit-ring"></div>
-                    <div class="orbit-ring"></div>
-                    <div class="orbit-core"></div>
+    if is_landing:
+        st.markdown(
+            """
+            <div class="hero-wrap">
+                <div class="brand-pill">
+                    <span class="brand-badge">arXiv</span>
+                    <span>→ Markdown</span>
                 </div>
-                <p class="processing-text">
-                    <span class="step">{latest_log}</span>
+                <h1 class="hero-title">Convert any arXiv paper to clean Markdown</h1>
+                <p class="hero-subtitle">
+                    Paste a paper link or ID to extract structured sections, LaTeX math, and tables ready for notes or LLMs.
                 </p>
             </div>
-            """, unsafe_allow_html=True)
-            
-            # Process in background
-            arxiv_id = st.session_state.arxiv_id
-            logger = st.session_state.process_logger
-            
-            markdown, used_tex = process_arxiv(arxiv_id, logger)
-            
-            st.session_state.result_markdown = markdown
-            st.session_state.used_fallback = not used_tex
-            st.session_state.processing = False
-            st.rerun()
-        
-        # Results
-        if st.session_state.result_markdown is not None:
-            logger = st.session_state.process_logger
-            arxiv_id = st.session_state.arxiv_id
-            
-            # Status badge
-            if st.session_state.used_fallback:
-                st.markdown("""
-                <div class="status-badge warning">
-                    ⚠ TeX source unavailable · Converted via PDF fallback
+            """,
+            unsafe_allow_html=True,
+        )
+    else:
+        st.markdown(
+            """
+            <div class="compact-topbar">
+                <div class="compact-brand">
+                    <span class="compact-brand-badge">arXiv</span>
+                    <span>→ Markdown</span>
                 </div>
-                """, unsafe_allow_html=True)
-            else:
-                st.markdown("""
-                <div class="status-badge success">
-                    ✓ Converted from TeX source
-                </div>
-                """, unsafe_allow_html=True)
-            
-            # Tabs
-            tab1, tab2 = st.tabs(["Preview 🌟", "Raw Code 💻"])
-            
-            with tab1:
-                st.markdown("""
-                <div class="preview-card">
-                    <div class="preview-content">
-                """, unsafe_allow_html=True)
-                st.markdown(st.session_state.result_markdown, unsafe_allow_html=True)
-                st.markdown("""
-                    </div>
-                </div>
-                """, unsafe_allow_html=True)
-            
-            with tab2:
-                st.markdown(f"""
-                <div class="raw-card">
-                    <div class="raw-header">
-                        <span class="raw-title">arXiv:{arxiv_id}.md</span>
-                        {create_download_link(st.session_state.result_markdown, f"{arxiv_id}.md")}
-                    </div>
-                    <textarea class="raw-code" readonly spellcheck="false">{st.session_state.result_markdown}</textarea>
-                </div>
-                """, unsafe_allow_html=True)
-            
-            # Logs
-            with st.expander("📋 Process Logs", expanded=False):
-                st.markdown(f"""
-                <div class="logs-content">
-                    {logger.get_logs_html()}
-                </div>
-                """, unsafe_allow_html=True)
-        
-        st.markdown('</div>', unsafe_allow_html=True)
+                <span class="compact-tagline">Paste another URL or ID anytime</span>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
 
-    # Auto-focus script
-    st.markdown("""
-    <script>
-    // Auto-focus input on load
-    document.addEventListener('DOMContentLoaded', function() {
-        const input = document.querySelector('input[placeholder*="arXiv"]');
-        if (input) input.focus();
-    });
-    
-    // Smooth scroll for anchor links
-    document.querySelectorAll('a[href^="#"]').forEach(anchor => {
-        anchor.addEventListener('click', function(e) {
-            e.preventDefault();
-            document.querySelector(this.getAttribute('href')).scrollIntoView({
-                behavior: 'smooth'
-            });
-        });
-    });
-    </script>
-    """, unsafe_allow_html=True)
+    render_url_card(is_landing=is_landing)
+
+    if st.session_state.error_message:
+        st.error(st.session_state.error_message)
+        if st.session_state.process_logger.entries:
+            with st.expander("View conversion log", expanded=False):
+                st.markdown(
+                    f'<div class="logs-box">{st.session_state.process_logger.get_logs_html()}</div>',
+                    unsafe_allow_html=True,
+                )
+
+    if is_landing:
+        st.markdown('<p class="examples-caption">Or try a landmark paper in one click:</p>', unsafe_allow_html=True)
+        with st.container(key="examples_row"):
+            cols = st.columns(len(EXAMPLE_PAPERS), gap="small")
+            for col, (label, pid) in zip(cols, EXAMPLE_PAPERS):
+                with col:
+                    if st.button(f"{label} · {pid}", key=f"ex_{pid}", width="stretch"):
+                        _start_conversion(pid)
+
+        st.markdown(
+            """
+            <div class="features-grid">
+                <div class="feature-item">
+                    <p class="feature-title">TeX-first accuracy</p>
+                    <p class="feature-desc">Downloads the original LaTeX archive and resolves <code>\\input</code> files before converting.</p>
+                </div>
+                <div class="feature-item">
+                    <p class="feature-title">Clean math &amp; tables</p>
+                    <p class="feature-desc">Outputs standard <code>$</code> equations and pipe tables for Obsidian, Notion, and LLMs.</p>
+                </div>
+                <div class="feature-item">
+                    <p class="feature-title">Automatic PDF fallback</p>
+                    <p class="feature-desc">Seamlessly extracts Markdown from the PDF whenever TeX source is unavailable.</p>
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        inject_autofocus()
+
+    if st.session_state.trigger_convert:
+        run_conversion()
+    elif st.session_state.result_markdown is not None:
+        render_results()
 
 
 if __name__ == "__main__":
