@@ -308,8 +308,53 @@ def resolve_inputs(main_tex_path: str, process_logger: ProcessLogger, visited: O
     return "\n".join(resolved_lines)
 
 
+def _flatten_table_cell_macros(tex: str) -> str:
+    """Flatten \\makecell, \\thead, and \\shortstack inside LaTeX tables so Pandoc parses them."""
+    pattern = re.compile(r'\\(?:makecell|thead|shortstack)(?:\[[^\]]*\])?\{')
+    out: List[str] = []
+    i = 0
+    while i < len(tex):
+        m = pattern.search(tex, i)
+        if not m:
+            out.append(tex[i:])
+            break
+        out.append(tex[i:m.start()])
+        j = m.end()
+        depth = 1
+        while j < len(tex) and depth > 0:
+            if tex[j] == '{' and (j == 0 or tex[j - 1] != '\\'):
+                depth += 1
+            elif tex[j] == '}' and (j == 0 or tex[j - 1] != '\\'):
+                depth -= 1
+            j += 1
+        inner = tex[m.end():j - 1]
+        inner = re.sub(r'\\\\(?:\[[^\]]*\])?', ' ', inner)
+        out.append(inner)
+        i = j
+    return "".join(out)
+
+
+def _normalize_colspec(colspec: str) -> str:
+    """Map tabularx/tabulary column letters (X, L, R, C, J) outside braces to l/r/c."""
+    mapping = {'X': 'l', 'L': 'l', 'R': 'r', 'C': 'c', 'J': 'l'}
+    out: List[str] = []
+    depth = 0
+    for ch in colspec:
+        if ch == '{':
+            depth += 1
+            out.append(ch)
+        elif ch == '}' and depth > 0:
+            depth -= 1
+            out.append(ch)
+        elif depth == 0 and ch in mapping:
+            out.append(mapping[ch])
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 def _preprocess_tex(tex_content: str) -> str:
-    """Unwrap CJK wrappers and strip low-level TeX glue primitives for Pandoc compatibility."""
+    """Normalize LaTeX wrappers, table cell macros, and glue primitives for Pandoc."""
     tex_content = re.sub(
         r'\\begin\{CJK\*?\}(?:\[[^\]]*\])?(?:\{[^}]*\}){1,2}',
         '',
@@ -322,16 +367,43 @@ def _preprocess_tex(tex_content: str) -> str:
         ' ',
         tex_content,
     )
+    tex_content = _flatten_table_cell_macros(tex_content)
+    tex_content = re.sub(
+        r'\\begin\{(?:tabularx|tabulary|xltabular|tabular\*)\}\{[^}]*\}\{([^}]*)\}',
+        lambda m: f"\\begin{{tabular}}{{{_normalize_colspec(m.group(1))}}}",
+        tex_content,
+    )
+    tex_content = re.sub(r'\\end\{(?:tabularx|tabulary|xltabular|tabular\*)\}', r'\\end{tabular}', tex_content)
+    tex_content = re.sub(
+        r'\\begin\{wrapfigure\}(?:\[[^\]]*\])?\{[^}]*\}\{[^}]*\}',
+        r'\\begin{figure}',
+        tex_content,
+    )
+    tex_content = re.sub(r'\\end\{wrapfigure\}', r'\\end{figure}', tex_content)
     return tex_content
 
 
 _EMPTY_PIPE_ROW_RE = re.compile(r'^\|(?:\s*\|)+\s*$')
 _SEP_PIPE_ROW_RE = re.compile(r'^\|(?:\s*:?-+:?\s*\|)+\s*$')
 _ANY_PIPE_ROW_RE = re.compile(r'^\|.*\|\s*$')
+_INLINE_MATH_IN_CELL_RE = re.compile(r'(?<!\$)\$(?!\$)([^$\n]+?)(?<!\$)\$(?!\$)')
+
+
+def _escape_pipes_in_table_math(row: str) -> str:
+    """Escape | inside inline $...$ math spans on pipe-table rows so GFM doesn't split cells."""
+    def _repl(match: re.Match) -> str:
+        inner = match.group(1)
+        if '|' not in inner:
+            return match.group(0)
+        inner = re.sub(r'(?<!\\)\|\|', r'\\Vert{}', inner)
+        inner = re.sub(r'(?<!\\)\|', r'\\vert{}', inner)
+        return f"${inner.strip()}$"
+
+    return _INLINE_MATH_IN_CELL_RE.sub(_repl, row)
 
 
 def _clean_markdown_tables(markdown: str) -> str:
-    """Promote empty pipe-table headers and turn Pandoc table captions into clean Markdown."""
+    """Promote empty pipe-table headers, protect math pipes, and clean captions."""
     lines = markdown.splitlines()
     n = len(lines)
     out: List[str] = []
@@ -356,7 +428,11 @@ def _clean_markdown_tables(markdown: str) -> str:
                 if _EMPTY_PIPE_ROW_RE.match(table_lines[2]):
                     table_lines.pop(2)
 
-            out.extend(table_lines)
+            for idx, tbl_ln in enumerate(table_lines):
+                if idx == 1:
+                    out.append(tbl_ln)
+                else:
+                    out.append(_escape_pipes_in_table_math(tbl_ln))
 
             # Check for a Pandoc table caption immediately or after one blank line
             cap_idx = i
@@ -425,6 +501,8 @@ def _normalize_markdown_math(markdown: str) -> str:
         return f"\n\n$$\n{cleaned_body}\n$$\n\n"
 
     markdown = re.sub(r'[ \t]*\$\$(.*?)\$\$[ \t]*', _clean_display_math, markdown, flags=re.DOTALL)
+    # Strip Pandoc raw-HTML spacer comments (e.g. `<!-- -->`{=html})
+    markdown = re.sub(r'`<!--\s*-->`\{=html\}', '', markdown)
     markdown = _clean_markdown_tables(markdown)
     # Collapse excessive blank lines
     markdown = re.sub(r'\n{3,}', '\n\n', markdown)
