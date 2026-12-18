@@ -31,7 +31,7 @@ except ImportError:
 
 
 st.set_page_config(
-    page_title="arXiv to Markdown",
+    page_title="arXiv to Markdown & Org-mode",
     page_icon="📄",
     layout="centered",
     initial_sidebar_state="collapsed",
@@ -345,6 +345,13 @@ def _clean_markdown_tables(markdown: str) -> str:
     return "\n".join(out)
 
 
+def _clean_katex_math_body(body: str) -> str:
+    """Strip full-line TeX comments and \\label{...} inside math blocks for KaTeX."""
+    body = re.sub(r'(?m)^\s*%.*(?:\r?\n)?', '', body)
+    body = re.sub(r'\\label\{[^}]*\}', '', body)
+    return body.strip()
+
+
 def _normalize_markdown_math(markdown: str) -> str:
     """Normalize LaTeX math delimiters and Pandoc tables into clean Markdown."""
     if not markdown or not markdown.strip():
@@ -352,13 +359,29 @@ def _normalize_markdown_math(markdown: str) -> str:
     # Inline math \( ... \) -> $ ... $
     markdown = re.sub(r'\\\((.*?)\\\)', lambda m: f"${m.group(1).strip()}$", markdown, flags=re.DOTALL)
     # Display math \[ ... \] -> $$\n...\n$$
-    markdown = re.sub(r'\\\[(.*?)\\\]', lambda m: f"\n$$\n{m.group(1).strip()}\n$$\n", markdown, flags=re.DOTALL)
-    # Unwrap Pandoc-emitted $$\begin{env}...\end{env}$$ or standalone \begin{env}...\end{env}
-    for env in ('equation', 'align', 'gather'):
-        wrapped_pat = rf'\$\$\s*\\begin\{{{env}\*?\}}(.*?)\\end\{{{env}\*?\}}\s*\$\$'
-        markdown = re.sub(wrapped_pat, lambda m: f"\n$$\n{m.group(1).strip()}\n$$\n", markdown, flags=re.DOTALL)
-        bare_pat = rf'\\begin\{{{env}\*?\}}(.*?)\\end\{{{env}\*?\}}'
-        markdown = re.sub(bare_pat, lambda m: f"\n$$\n{m.group(1).strip()}\n$$\n", markdown, flags=re.DOTALL)
+    markdown = re.sub(
+        r'\\\[(.*?)\\\]',
+        lambda m: f"\n$$\n{_clean_katex_math_body(m.group(1))}\n$$\n",
+        markdown,
+        flags=re.DOTALL,
+    )
+    # Convert equation/align/gather (wrapped in $$...$$ or bare) into KaTeX-safe $$ blocks
+    env_map = {
+        'equation': None,
+        'align': 'aligned',
+        'gather': 'gathered',
+    }
+    for env, katex_env in env_map.items():
+        def _fmt_env(body: str, inner: Optional[str] = katex_env) -> str:
+            cleaned_body = _clean_katex_math_body(body)
+            if inner:
+                return f"\n$$\n\\begin{{{inner}}}\n{cleaned_body}\n\\end{{{inner}}}\n$$\n"
+            return f"\n$$\n{cleaned_body}\n$$\n"
+
+        wrapped_pat = rf'\$\$\s*\\begin\{{{env}(\*?)\}}(.*?)\\end\{{{env}\1\}}\s*\$\$'
+        markdown = re.sub(wrapped_pat, lambda m: _fmt_env(m.group(2)), markdown, flags=re.DOTALL)
+        bare_pat = rf'\\begin\{{{env}(\*?)\}}(.*?)\\end\{{{env}\1\}}'
+        markdown = re.sub(bare_pat, lambda m: _fmt_env(m.group(2)), markdown, flags=re.DOTALL)
     markdown = _clean_markdown_tables(markdown)
     # Collapse excessive blank lines
     markdown = re.sub(r'\n{3,}', '\n\n', markdown)
@@ -412,6 +435,137 @@ def convert_tex_to_markdown(tex_content: str, process_logger: ProcessLogger) -> 
         return None
 
 
+def _normalize_org_output(org_text: str) -> str:
+    """Unwrap invalid nested \\[\\begin{env}...\\end{env}\\] delimiters in Pandoc Org output."""
+    if not org_text or not org_text.strip():
+        return ""
+    org_text = re.sub(
+        r'\\\[\s*(\\begin\{(equation|align|gather|multline|eqnarray)\*?\}.*?\\end\{\2\*?\})\s*\\\]',
+        r'\1',
+        org_text,
+        flags=re.DOTALL,
+    )
+    org_text = re.sub(r'\n{3,}', '\n\n', org_text)
+    cleaned = org_text.strip()
+    return (cleaned + '\n') if cleaned else ""
+
+
+def _build_org_header(arxiv_id: str, meta: Optional[Dict[str, object]]) -> str:
+    """Build an idiomatic Emacs Org-mode metadata header."""
+    title = meta["title"] if meta and meta.get("title") else f"arXiv:{arxiv_id}"
+    lines = [f"#+TITLE: {title}"]
+    if meta and meta.get("authors"):
+        authors = ", ".join(str(a) for a in meta["authors"])  # type: ignore[attr-defined]
+        lines.append(f"#+AUTHOR: {authors}")
+    if meta and meta.get("year"):
+        lines.append(f"#+DATE: {meta['year']}")
+    lines.append(f"#+URL: https://arxiv.org/abs/{arxiv_id}")
+    return "\n".join(lines) + "\n\n"
+
+
+def convert_tex_to_org(
+    tex_content: str,
+    process_logger: ProcessLogger,
+    arxiv_id: str,
+    meta: Optional[Dict[str, object]] = None,
+) -> Optional[str]:
+    process_logger.log("Converting LaTeX to Org-mode via Pandoc")
+    extra_args = ['--wrap=none', '--strip-comments']
+
+    try:
+        if pypandoc:
+            output = pypandoc.convert_text(
+                tex_content,
+                'org',
+                format='latex',
+                extra_args=extra_args,
+            )
+        else:
+            with tempfile.NamedTemporaryFile(mode='w', suffix='.tex', delete=False, encoding='utf-8') as f:
+                f.write(tex_content)
+                tex_file = f.name
+            try:
+                result = subprocess.run(
+                    ['pandoc', tex_file, '-f', 'latex', '-t', 'org', *extra_args],
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
+                if result.returncode != 0:
+                    process_logger.log(f"Pandoc error: {result.stderr}", "error")
+                    return None
+                output = result.stdout
+            finally:
+                if os.path.exists(tex_file):
+                    os.unlink(tex_file)
+
+        if not output or not output.strip():
+            return None
+
+        cleaned = _normalize_org_output(output)
+        if not cleaned:
+            return None
+        process_logger.log("LaTeX to Org-mode conversion complete", "success")
+        return _build_org_header(arxiv_id, meta) + cleaned
+    except Exception as e:
+        process_logger.log(f"Pandoc Org-mode conversion failed: {e}", "error")
+        return None
+
+
+def convert_markdown_to_org(
+    md_content: str,
+    process_logger: ProcessLogger,
+    arxiv_id: str,
+    meta: Optional[Dict[str, object]] = None,
+) -> Optional[str]:
+    process_logger.log("Converting PDF Markdown to Org-mode")
+    header = _build_org_header(arxiv_id, meta)
+    try:
+        if pypandoc:
+            output = pypandoc.convert_text(
+                md_content,
+                'org',
+                format='markdown',
+                extra_args=['--wrap=none'],
+            )
+        else:
+            with tempfile.NamedTemporaryFile(mode='w', suffix='.md', delete=False, encoding='utf-8') as f:
+                f.write(md_content)
+                md_file = f.name
+            try:
+                result = subprocess.run(
+                    ['pandoc', md_file, '-f', 'markdown', '-t', 'org', '--wrap=none'],
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
+                if result.returncode != 0:
+                    raise RuntimeError(result.stderr)
+                output = result.stdout
+            finally:
+                if os.path.exists(md_file):
+                    os.unlink(md_file)
+
+        if output and output.strip():
+            cleaned = _normalize_org_output(output)
+            if cleaned:
+                process_logger.log("Markdown to Org-mode conversion complete", "success")
+                return header + cleaned
+    except Exception as e:
+        process_logger.log(f"Pandoc Markdown->Org failed ({e}), using basic heading fallback", "warning")
+
+    # Pure-Python fallback: convert Markdown ATX headings to Org stars
+    fallback_lines = []
+    for line in md_content.splitlines():
+        m = re.match(r'^(#{1,6})\s+(.*)$', line)
+        if m:
+            fallback_lines.append(f"{'*' * len(m.group(1))} {m.group(2)}")
+        else:
+            fallback_lines.append(line)
+    fallback_body = re.sub(r'\n{3,}', '\n\n', "\n".join(fallback_lines)).strip() + '\n'
+    return header + fallback_body
+
+
 def convert_pdf_to_markdown(arxiv_id: str, process_logger: ProcessLogger) -> Optional[str]:
     process_logger.log("Attempting PDF fallback conversion")
     pdf_url = f"https://arxiv.org/pdf/{arxiv_id}.pdf"
@@ -457,8 +611,13 @@ def convert_pdf_to_markdown(arxiv_id: str, process_logger: ProcessLogger) -> Opt
             os.unlink(pdf_path)
 
 
-def process_arxiv(arxiv_id: str, process_logger: ProcessLogger) -> Tuple[Optional[str], bool]:
-    process_logger.log(f"Processing arXiv:{arxiv_id}")
+def process_arxiv(
+    arxiv_id: str,
+    process_logger: ProcessLogger,
+    output_format: str = "markdown",
+    meta: Optional[Dict[str, object]] = None,
+) -> Dict[str, object]:
+    process_logger.log(f"Processing arXiv:{arxiv_id} ({output_format})")
 
     with tempfile.TemporaryDirectory() as tmpdir:
         src_url = f"https://arxiv.org/src/{arxiv_id}"
@@ -471,17 +630,56 @@ def process_arxiv(arxiv_id: str, process_logger: ProcessLogger) -> Tuple[Optiona
                     process_logger.log("Resolving \\input and \\include commands")
                     full_tex = resolve_inputs(main_tex, process_logger)
                     if full_tex.strip():
-                        markdown = convert_tex_to_markdown(full_tex, process_logger)
-                        if markdown and len(markdown.strip()) >= 200:
-                            return markdown, True
+                        if output_format == "org":
+                            org_text = convert_tex_to_org(full_tex, process_logger, arxiv_id, meta)
+                            if org_text and len(org_text.strip()) >= 200:
+                                preview_md = convert_tex_to_markdown(full_tex, process_logger)
+                                return {
+                                    "output": org_text,
+                                    "preview_markdown": preview_md,
+                                    "used_tex": True,
+                                    "raw_tex": full_tex,
+                                    "raw_pdf_md": None,
+                                }
+                        else:
+                            markdown = convert_tex_to_markdown(full_tex, process_logger)
+                            if markdown and len(markdown.strip()) >= 200:
+                                return {
+                                    "output": markdown,
+                                    "preview_markdown": markdown,
+                                    "used_tex": True,
+                                    "raw_tex": full_tex,
+                                    "raw_pdf_md": None,
+                                }
                         process_logger.log("TeX conversion produced empty/insufficient output", "warning")
 
     process_logger.log("TeX source unavailable or conversion failed — trying PDF fallback", "warning")
-    markdown = convert_pdf_to_markdown(arxiv_id, process_logger)
-    if markdown:
-        return markdown, False
+    pdf_md = convert_pdf_to_markdown(arxiv_id, process_logger)
+    if pdf_md:
+        if output_format == "org":
+            org_text = convert_markdown_to_org(pdf_md, process_logger, arxiv_id, meta)
+            return {
+                "output": org_text,
+                "preview_markdown": pdf_md,
+                "used_tex": False,
+                "raw_tex": None,
+                "raw_pdf_md": pdf_md,
+            }
+        return {
+            "output": pdf_md,
+            "preview_markdown": pdf_md,
+            "used_tex": False,
+            "raw_tex": None,
+            "raw_pdf_md": pdf_md,
+        }
 
-    return None, False
+    return {
+        "output": None,
+        "preview_markdown": None,
+        "used_tex": False,
+        "raw_tex": None,
+        "raw_pdf_md": None,
+    }
 
 
 def compute_markdown_stats(markdown: str) -> Dict[str, str]:
@@ -501,8 +699,13 @@ def compute_markdown_stats(markdown: str) -> Dict[str, str]:
     }
 
 
-def inject_styles(compact_top: bool):
+def inject_styles(compact_top: bool, output_format: str = "markdown"):
     top_pad = "1.25rem" if compact_top else "3.25rem"
+    is_org = output_format == "org"
+    accent = "#136157" if is_org else "#B31B1B"
+    accent_hover = "#0E4C44" if is_org else "#961515"
+    accent_ring = "rgba(19, 97, 87, 0.12)" if is_org else "rgba(179, 27, 27, 0.11)"
+    accent_shadow = "rgba(19, 97, 87, 0.22)" if is_org else "rgba(179, 27, 27, 0.22)"
     css = f"""
 <style>
 @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&family=Newsreader:ital,opsz,wght@0,6..72,500;0,6..72,600;0,6..72,700;1,6..72,500&display=swap');
@@ -519,6 +722,12 @@ def inject_styles(compact_top: bool):
     --crimson: #B31B1B;
     --crimson-hover: #961515;
     --crimson-soft: rgba(179, 27, 27, 0.08);
+    --teal: #136157;
+    --teal-soft: rgba(19, 97, 87, 0.10);
+    --accent: {accent};
+    --accent-hover: {accent_hover};
+    --accent-ring: {accent_ring};
+    --accent-shadow: {accent_shadow};
     --green-bg: #ECFDF5;
     --green-text: #065F46;
     --green-border: #A7F3D0;
@@ -591,6 +800,10 @@ div[data-testid="stElementContainer"]:has(iframe[height="0"]),
     font-weight: 700;
     font-size: 0.85rem;
     letter-spacing: 0.01em;
+    transition: background-color 0.25s ease;
+}}
+.brand-badge.org {{
+    background: var(--teal);
 }}
 .hero-title {{
     font-family: 'Newsreader', Georgia, serif;
@@ -635,6 +848,10 @@ div[data-testid="stElementContainer"]:has(iframe[height="0"]),
     border-radius: 7px;
     font-size: 0.9rem;
     font-weight: 700;
+    transition: background-color 0.25s ease;
+}}
+.compact-brand-badge.org {{
+    background: var(--teal);
 }}
 .compact-tagline {{
     font-size: 0.82rem;
@@ -651,8 +868,8 @@ div[data-testid="stElementContainer"]:has(iframe[height="0"]),
     transition: border-color 0.16s ease, box-shadow 0.16s ease !important;
 }}
 .st-key-url_card:focus-within {{
-    border-color: var(--crimson) !important;
-    box-shadow: 0 0 0 4px rgba(179, 27, 27, 0.11), 0 12px 32px rgba(28, 25, 23, 0.07) !important;
+    border-color: var(--accent) !important;
+    box-shadow: 0 0 0 4px var(--accent-ring), 0 12px 32px rgba(28, 25, 23, 0.07) !important;
 }}
 .st-key-url_card [data-testid="stForm"] {{
     border: none !important;
@@ -670,7 +887,7 @@ div[data-testid="stElementContainer"]:has(iframe[height="0"]),
 }}
 .st-key-url_card [data-testid="stTextInput"] > div > div:focus-within {{
     background-color: var(--surface) !important;
-    border-color: var(--crimson) !important;
+    border-color: var(--accent) !important;
 }}
 .st-key-url_card [data-testid="stTextInput"] input {{
     font-family: 'Inter', sans-serif !important;
@@ -689,13 +906,13 @@ div[data-testid="stElementContainer"]:has(iframe[height="0"]),
 .st-key-result_header button[kind="primary"],
 button[data-testid="stBaseButton-primaryFormSubmit"],
 button[data-testid="stBaseButton-primary"] {{
-    background-color: var(--crimson) !important;
-    border-color: var(--crimson) !important;
+    background-color: var(--accent) !important;
+    border-color: var(--accent) !important;
     color: #FFFFFF !important;
     font-weight: 600 !important;
     border-radius: 10px !important;
-    transition: background-color 0.15s ease, transform 0.1s ease, box-shadow 0.15s ease !important;
-    box-shadow: 0 2px 6px rgba(179, 27, 27, 0.22) !important;
+    transition: background-color 0.18s ease, transform 0.1s ease, box-shadow 0.18s ease !important;
+    box-shadow: 0 2px 6px var(--accent-shadow) !important;
 }}
 .st-key-url_card button[data-testid="stBaseButton-primaryFormSubmit"] {{
     min-height: 50px !important;
@@ -703,8 +920,8 @@ button[data-testid="stBaseButton-primary"] {{
 }}
 button[data-testid="stBaseButton-primaryFormSubmit"]:hover,
 button[data-testid="stBaseButton-primary"]:hover {{
-    background-color: var(--crimson-hover) !important;
-    border-color: var(--crimson-hover) !important;
+    background-color: var(--accent-hover) !important;
+    border-color: var(--accent-hover) !important;
     color: #FFFFFF !important;
 }}
 button[data-testid="stBaseButton-primaryFormSubmit"]:active,
@@ -830,6 +1047,28 @@ button[data-testid="stBaseButton-primary"]:active {{
     color: var(--amber-text);
     border-color: var(--amber-border);
 }}
+.pill.fmt-md {{
+    background: var(--crimson-soft);
+    color: var(--crimson);
+    border-color: rgba(179, 27, 27, 0.22);
+    font-weight: 600;
+}}
+.pill.fmt-org {{
+    background: var(--teal-soft);
+    color: var(--teal);
+    border-color: rgba(19, 97, 87, 0.24);
+    font-weight: 600;
+}}
+.preview-org-note {{
+    font-size: 0.82rem;
+    color: var(--text-secondary);
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--teal);
+    border-radius: 8px;
+    padding: 0.55rem 0.85rem;
+    margin-bottom: 1.15rem;
+}}
 .pill-link {{
     text-decoration: none !important;
     color: var(--crimson) !important;
@@ -871,7 +1110,7 @@ button[data-testid="stBaseButton-primary"]:active {{
     padding: 0.6rem 0.2rem !important;
 }}
 [data-testid="stTabs"] button[role="tab"][aria-selected="true"] {{
-    color: var(--crimson) !important;
+    color: var(--accent) !important;
     font-weight: 600 !important;
 }}
 
@@ -993,9 +1232,307 @@ button[data-testid="stBaseButton-primary"]:active {{
     st.markdown(css, unsafe_allow_html=True)
 
 
-def render_copy_button(markdown_text: str):
-    """Render a self-contained, theme-matched Copy Markdown button."""
-    payload = json.dumps(markdown_text).replace("</", "<\\/")
+_VISCOUS_TOGGLE_HTML = """
+<div class="vf-wrap" data-state="markdown">
+  <svg class="vf-svg-defs" width="0" height="0" aria-hidden="true" focusable="false">
+    <defs>
+      <filter id="vf-gooey" x="-30%" y="-40%" width="160%" height="180%">
+        <feGaussianBlur in="SourceGraphic" stdDeviation="4.5" result="blur" />
+        <feColorMatrix in="blur" mode="matrix"
+          values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 21 -9" result="goo" />
+        <feComposite in="SourceGraphic" in2="goo" operator="atop" />
+      </filter>
+    </defs>
+  </svg>
+  <button type="button" class="vf-label vf-label-md" data-target="markdown">Markdown</button>
+  <button type="button" role="switch" class="vf-switch" aria-checked="false" aria-label="Toggle between Markdown and Org-mode output">
+    <span class="vf-track">
+      <span class="vf-meniscus"></span>
+    </span>
+    <span class="vf-goo-stage" aria-hidden="true">
+      <span class="vf-blob vf-blob-main"></span>
+      <span class="vf-blob vf-blob-trail-1"></span>
+      <span class="vf-blob vf-blob-trail-2"></span>
+    </span>
+    <span class="vf-gloss" aria-hidden="true"></span>
+  </button>
+  <button type="button" class="vf-label vf-label-org" data-target="org">Org-mode</button>
+</div>
+"""
+
+_VISCOUS_TOGGLE_CSS = """
+.vf-wrap {
+    display: inline-flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 10px;
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+    user-select: none;
+    padding: 2px 0;
+    width: 100%;
+}
+.vf-svg-defs {
+    position: absolute;
+    width: 0;
+    height: 0;
+    overflow: hidden;
+    pointer-events: none;
+}
+.vf-label {
+    background: none;
+    border: none;
+    padding: 4px 6px;
+    margin: 0;
+    font-family: inherit;
+    font-size: 0.84rem;
+    font-weight: 500;
+    color: #78716C;
+    cursor: pointer;
+    border-radius: 6px;
+    transition: color 0.25s ease, transform 0.2s ease;
+    line-height: 1.2;
+}
+.vf-label:hover {
+    color: #1C1917;
+}
+.vf-wrap[data-state="markdown"] .vf-label-md {
+    color: #B31B1B;
+    font-weight: 600;
+}
+.vf-wrap[data-state="org"] .vf-label-org {
+    color: #136157;
+    font-weight: 600;
+}
+.vf-switch {
+    position: relative;
+    width: 68px;
+    height: 32px;
+    padding: 0;
+    margin: 0;
+    border: none;
+    background: transparent;
+    cursor: pointer;
+    flex-shrink: 0;
+    outline: none;
+    border-radius: 999px;
+}
+.vf-switch:focus-visible {
+    box-shadow: 0 0 0 3px rgba(179, 27, 27, 0.22);
+}
+.vf-wrap[data-state="org"] .vf-switch:focus-visible {
+    box-shadow: 0 0 0 3px rgba(19, 97, 87, 0.24);
+}
+.vf-track {
+    position: absolute;
+    inset: 0;
+    border-radius: 999px;
+    background: #EFECE6;
+    border: 1.5px solid #D6D0C4;
+    box-shadow: inset 0 2px 5px rgba(28, 25, 23, 0.10);
+    overflow: hidden;
+    transition: border-color 0.35s ease, background-color 0.35s ease;
+}
+.vf-wrap[data-state="markdown"] .vf-track {
+    border-color: rgba(179, 27, 27, 0.28);
+}
+.vf-wrap[data-state="org"] .vf-track {
+    border-color: rgba(19, 97, 87, 0.32);
+    background: #E8F1EF;
+}
+.vf-meniscus {
+    position: absolute;
+    inset: 0;
+    background: radial-gradient(circle at 22% 50%, rgba(179, 27, 27, 0.14), transparent 62%);
+    opacity: 0.9;
+    transition: transform 0.55s cubic-bezier(0.22, 1, 0.36, 1), background 0.4s ease;
+}
+.vf-wrap[data-state="org"] .vf-meniscus {
+    background: radial-gradient(circle at 78% 50%, rgba(19, 97, 87, 0.18), transparent 62%);
+}
+.vf-goo-stage {
+    position: absolute;
+    inset: 0;
+    filter: url(#vf-gooey);
+    pointer-events: none;
+    overflow: visible;
+}
+.vf-blob {
+    position: absolute;
+    border-radius: 999px;
+    background: #B31B1B;
+    will-change: transform, background-color;
+}
+.vf-wrap[data-state="org"] .vf-blob {
+    background: #136157;
+}
+.vf-blob-main {
+    width: 24px;
+    height: 24px;
+    top: 4px;
+    left: 4px;
+    transform: translateX(0px);
+    transition:
+        transform 0.52s cubic-bezier(0.34, 1.48, 0.64, 1),
+        background-color 0.42s ease;
+}
+.vf-blob-trail-1 {
+    width: 17px;
+    height: 17px;
+    top: 7.5px;
+    left: 7.5px;
+    transform: translateX(0px);
+    transition:
+        transform 0.62s cubic-bezier(0.22, 1, 0.36, 1) 0.05s,
+        background-color 0.42s ease;
+}
+.vf-blob-trail-2 {
+    width: 11px;
+    height: 11px;
+    top: 10.5px;
+    left: 10.5px;
+    transform: translateX(0px);
+    transition:
+        transform 0.68s cubic-bezier(0.22, 1, 0.36, 1) 0.105s,
+        background-color 0.42s ease;
+}
+.vf-wrap[data-state="org"] .vf-blob-main,
+.vf-wrap[data-state="org"] .vf-blob-trail-1,
+.vf-wrap[data-state="org"] .vf-blob-trail-2 {
+    transform: translateX(36px);
+}
+.vf-switch.vf-flowing .vf-blob-main {
+    animation: vfStretch 0.54s cubic-bezier(0.34, 1.35, 0.64, 1);
+}
+@keyframes vfStretch {
+    0% { scale: 1 1; }
+    35% { scale: 1.36 0.82; }
+    72% { scale: 0.92 1.08; }
+    100% { scale: 1 1; }
+}
+.vf-gloss {
+    position: absolute;
+    top: 8px;
+    left: 10px;
+    width: 9px;
+    height: 5px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.52);
+    transform: translateX(0px) rotate(-14deg);
+    pointer-events: none;
+    transition: transform 0.52s cubic-bezier(0.34, 1.48, 0.64, 1);
+}
+.vf-wrap[data-state="org"] .vf-gloss {
+    transform: translateX(36px) rotate(-14deg);
+}
+@media (max-width: 640px) {
+    .vf-wrap {
+        justify-content: flex-start;
+        margin-top: 4px;
+    }
+}
+@media (prefers-reduced-motion: reduce) {
+    .vf-blob-main, .vf-blob-trail-1, .vf-blob-trail-2, .vf-gloss, .vf-track, .vf-meniscus {
+        transition-duration: 0.01ms !important;
+        transition-delay: 0ms !important;
+    }
+    .vf-switch.vf-flowing .vf-blob-main {
+        animation: none !important;
+    }
+}
+"""
+
+_VISCOUS_TOGGLE_JS = """
+export default function(component) {
+    const { data, setTriggerValue, parentElement } = component;
+    const root = parentElement.querySelector('.vf-wrap');
+    if (!root) return;
+
+    const btn = root.querySelector('.vf-switch');
+    const lblMd = root.querySelector('.vf-label-md');
+    const lblOrg = root.querySelector('.vf-label-org');
+
+    const incomingFmt = (data && data.format === 'org') ? 'org' : 'markdown';
+    if (!root._vfPending) {
+        root.dataset.state = incomingFmt;
+        btn.setAttribute('aria-checked', String(incomingFmt === 'org'));
+    }
+
+    if (!root._vfBound) {
+        root._vfBound = true;
+        let flowTimer = null;
+        let commitTimer = null;
+
+        const applyFormat = (nextFmt) => {
+            const current = root.dataset.state === 'org' ? 'org' : 'markdown';
+            if (nextFmt === current) return;
+
+            root._vfPending = true;
+            root.dataset.state = nextFmt;
+            btn.setAttribute('aria-checked', String(nextFmt === 'org'));
+
+            btn.classList.remove('vf-flowing');
+            void btn.offsetWidth;
+            btn.classList.add('vf-flowing');
+
+            if (flowTimer) clearTimeout(flowTimer);
+            flowTimer = setTimeout(() => {
+                btn.classList.remove('vf-flowing');
+            }, 580);
+
+            if (commitTimer) clearTimeout(commitTimer);
+            commitTimer = setTimeout(() => {
+                root._vfPending = false;
+                setTriggerValue('format', nextFmt);
+            }, 240);
+        };
+
+        btn.onclick = () => {
+            const cur = root.dataset.state === 'org' ? 'org' : 'markdown';
+            applyFormat(cur === 'org' ? 'markdown' : 'org');
+        };
+        lblMd.onclick = () => applyFormat('markdown');
+        lblOrg.onclick = () => applyFormat('org');
+    }
+}
+"""
+
+_VISCOUS_TOGGLE = (
+    st.components.v2.component(
+        "viscous_format_toggle",
+        html=_VISCOUS_TOGGLE_HTML,
+        css=_VISCOUS_TOGGLE_CSS,
+        js=_VISCOUS_TOGGLE_JS,
+        isolate_styles=False,
+    )
+    if hasattr(st.components, "v2")
+    else None
+)
+
+
+def render_format_toggle():
+    """Render the viscous fluid Markdown <-> Org-mode toggle and handle switches."""
+    current_fmt = st.session_state.output_format
+    if _VISCOUS_TOGGLE is not None:
+        result = _VISCOUS_TOGGLE(
+            key="format_toggle",
+            data={"format": current_fmt},
+            on_format_change=lambda: None,
+        )
+        selected = getattr(result, "format", None)
+        if selected in ("markdown", "org") and selected != current_fmt:
+            _switch_output_format(selected)
+    else:
+        use_org = st.toggle("Org-mode output", value=(current_fmt == "org"), key="format_toggle_fallback")
+        target = "org" if use_org else "markdown"
+        if target != current_fmt:
+            _switch_output_format(target)
+
+
+def render_copy_button(text: str, label: str = "Copy Markdown"):
+    """Render a self-contained, theme-matched Copy button."""
+    payload = json.dumps(text).replace("</", "<\\/")
+    safe_label = html.escape(label)
+    js_label = json.dumps(label)
     html_snippet = f"""
 <!DOCTYPE html>
 <html>
@@ -1038,28 +1575,29 @@ def render_copy_button(markdown_text: str):
 </style>
 </head>
 <body>
-  <button id="copy-btn" type="button" onclick="copyMd()">
+  <button id="copy-btn" type="button" onclick="copyText()">
     <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
       <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
       <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
     </svg>
-    <span id="copy-label">Copy Markdown</span>
+    <span id="copy-label">{safe_label}</span>
   </button>
   <script>
-    const MD_TEXT = {payload};
-    async function copyMd() {{
+    const COPY_TEXT = {payload};
+    const DEFAULT_LABEL = {js_label};
+    async function copyText() {{
       const btn = document.getElementById('copy-btn');
       const lbl = document.getElementById('copy-label');
       let ok = false;
       try {{
         if (navigator.clipboard && window.isSecureContext) {{
-          await navigator.clipboard.writeText(MD_TEXT);
+          await navigator.clipboard.writeText(COPY_TEXT);
           ok = true;
         }}
       }} catch (e) {{}}
       if (!ok) {{
         const ta = document.createElement('textarea');
-        ta.value = MD_TEXT;
+        ta.value = COPY_TEXT;
         ta.style.position = 'fixed';
         ta.style.opacity = '0';
         document.body.appendChild(ta);
@@ -1072,7 +1610,7 @@ def render_copy_button(markdown_text: str):
         lbl.textContent = '✓ Copied!';
         setTimeout(() => {{
           btn.classList.remove('copied');
-          lbl.textContent = 'Copy Markdown';
+          lbl.textContent = DEFAULT_LABEL;
         }}, 2000);
       }}
     }}
@@ -1115,8 +1653,12 @@ def inject_autofocus():
 
 def _init_state():
     defaults = {
-        "result_markdown": None,
+        "result_output": None,
+        "preview_markdown": None,
         "used_fallback": False,
+        "output_format": "markdown",
+        "format_cache": {},
+        "cached_source": None,
         "process_logger": ProcessLogger(),
         "arxiv_id": "",
         "paper_meta": None,
@@ -1129,16 +1671,82 @@ def _init_state():
         if k not in st.session_state:
             st.session_state[k] = v
 
-    # Support deep-linking via ?id=1706.03762
+    # Support deep-linking via ?id=1706.03762&format=org
     if not st.session_state.query_bootstrapped:
         st.session_state.query_bootstrapped = True
+        qp_fmt = str(st.query_params.get("format", "")).lower()
+        if qp_fmt == "org":
+            st.session_state.output_format = "org"
         qp_id = st.query_params.get("id")
-        if qp_id and st.session_state.result_markdown is None and not st.session_state.trigger_convert:
+        if qp_id and st.session_state.result_output is None and not st.session_state.trigger_convert:
             parsed = extract_arxiv_id(str(qp_id))
             if parsed:
                 st.session_state.pending_input = parsed
                 st.session_state.arxiv_id = parsed
                 st.session_state.trigger_convert = True
+
+
+def _sync_format_query_param(fmt: str):
+    if fmt == "org":
+        st.query_params["format"] = "org"
+    elif "format" in st.query_params:
+        del st.query_params["format"]
+
+
+def _switch_output_format(new_format: str):
+    st.session_state.output_format = new_format
+    _sync_format_query_param(new_format)
+
+    arxiv_id = st.session_state.arxiv_id
+    if st.session_state.result_output is not None and arxiv_id:
+        cache_key = (arxiv_id, new_format)
+        cached = st.session_state.format_cache.get(cache_key)
+        if cached:
+            st.session_state.result_output = cached["output"]
+            st.session_state.preview_markdown = cached["preview_markdown"]
+            st.session_state.used_fallback = cached["used_fallback"]
+            st.rerun()
+
+        src = st.session_state.cached_source or {}
+        if src.get("arxiv_id") == arxiv_id:
+            proc_logger = st.session_state.process_logger
+            meta = st.session_state.paper_meta
+            converted = None
+            preview_md = st.session_state.preview_markdown
+            used_fallback = st.session_state.used_fallback
+
+            if src.get("raw_tex"):
+                if new_format == "org":
+                    converted = convert_tex_to_org(src["raw_tex"], proc_logger, arxiv_id, meta)
+                    if not preview_md:
+                        preview_md = convert_tex_to_markdown(src["raw_tex"], proc_logger)
+                else:
+                    converted = convert_tex_to_markdown(src["raw_tex"], proc_logger)
+                    preview_md = converted
+                used_fallback = False
+            elif src.get("raw_pdf_md"):
+                if new_format == "org":
+                    converted = convert_markdown_to_org(src["raw_pdf_md"], proc_logger, arxiv_id, meta)
+                else:
+                    converted = src["raw_pdf_md"]
+                preview_md = src["raw_pdf_md"]
+                used_fallback = True
+
+            if converted:
+                st.session_state.result_output = converted
+                st.session_state.preview_markdown = preview_md
+                st.session_state.used_fallback = used_fallback
+                st.session_state.format_cache[cache_key] = {
+                    "output": converted,
+                    "preview_markdown": preview_md,
+                    "used_fallback": used_fallback,
+                }
+                st.rerun()
+
+        # Fallback if raw source wasn't cached
+        st.session_state.trigger_convert = True
+
+    st.rerun()
 
 
 def _start_conversion(raw_input: str):
@@ -1157,8 +1765,10 @@ def _start_conversion(raw_input: str):
 
 
 def _reset_to_home():
-    st.session_state.result_markdown = None
+    st.session_state.result_output = None
+    st.session_state.preview_markdown = None
     st.session_state.used_fallback = False
+    st.session_state.cached_source = None
     st.session_state.process_logger = ProcessLogger()
     st.session_state.arxiv_id = ""
     st.session_state.paper_meta = None
@@ -1176,9 +1786,12 @@ def render_url_card(is_landing: bool):
         st.session_state.arxiv_input = st.session_state.pending_input
         st.session_state.pending_input = None
 
+    is_org = st.session_state.output_format == "org"
+    btn_label = "Convert to Org →" if is_org else "Convert →"
+
     with st.container(key="url_card"):
         with st.form("convert_form", clear_on_submit=False, border=False):
-            col_in, col_btn = st.columns([4.2, 1.3], vertical_alignment="center", gap="small")
+            col_in, col_btn = st.columns([4.1, 1.4], vertical_alignment="center", gap="small")
             with col_in:
                 user_input = st.text_input(
                     "arXiv URL or paper ID",
@@ -1188,19 +1801,30 @@ def render_url_card(is_landing: bool):
                 )
             with col_btn:
                 submitted = st.form_submit_button(
-                    "Convert →",
+                    btn_label,
                     type="primary",
                     width="stretch",
                 )
 
-        if is_landing:
-            st.markdown(
-                '<div class="url-hint">'
-                'Supports <code>arxiv.org/abs/…</code>, <code>/pdf/…</code>, <code>/html/…</code>, '
-                'or bare IDs · Press <strong>Enter</strong> to convert'
-                '</div>',
-                unsafe_allow_html=True,
-            )
+        col_hint, col_toggle = st.columns([1.35, 1.0], vertical_alignment="center", gap="small")
+        with col_hint:
+            if is_landing:
+                st.markdown(
+                    '<div class="url-hint">'
+                    'Supports <code>arxiv.org/abs/…</code>, <code>/pdf/…</code>, <code>/html/…</code>, '
+                    'or bare IDs'
+                    '</div>',
+                    unsafe_allow_html=True,
+                )
+            else:
+                st.markdown(
+                    '<div class="url-hint">'
+                    'Switch output format anytime — re-converts instantly'
+                    '</div>',
+                    unsafe_allow_html=True,
+                )
+        with col_toggle:
+            render_format_toggle()
 
     if submitted:
         if not user_input or not user_input.strip():
@@ -1212,6 +1836,7 @@ def render_url_card(is_landing: bool):
 
 def run_conversion():
     arxiv_id = st.session_state.arxiv_id
+    output_format = st.session_state.output_format
     st.session_state.error_message = None
 
     with st.status(f"Converting arXiv:{arxiv_id}…", expanded=True) as status:
@@ -1229,19 +1854,47 @@ def run_conversion():
         if meta:
             proc_logger.log(f"Found paper: {meta['title']}", "success")
 
-        markdown, used_tex = process_arxiv(arxiv_id, proc_logger)
+        bundle = process_arxiv(
+            arxiv_id,
+            proc_logger,
+            output_format=output_format,
+            meta=meta,
+        )
         st.session_state.process_logger = proc_logger
         st.session_state.paper_meta = meta
         st.session_state.trigger_convert = False
 
-        if markdown:
-            st.session_state.result_markdown = markdown
+        output_text = bundle.get("output")
+        preview_md = bundle.get("preview_markdown")
+        used_tex = bool(bundle.get("used_tex"))
+
+        if output_text:
+            st.session_state.result_output = output_text
+            st.session_state.preview_markdown = preview_md
             st.session_state.used_fallback = not used_tex
+            st.session_state.cached_source = {
+                "arxiv_id": arxiv_id,
+                "raw_tex": bundle.get("raw_tex"),
+                "raw_pdf_md": bundle.get("raw_pdf_md"),
+            }
+            st.session_state.format_cache[(arxiv_id, output_format)] = {
+                "output": output_text,
+                "preview_markdown": preview_md,
+                "used_fallback": not used_tex,
+            }
+            if output_format == "org" and preview_md:
+                st.session_state.format_cache[(arxiv_id, "markdown")] = {
+                    "output": preview_md,
+                    "preview_markdown": preview_md,
+                    "used_fallback": not used_tex,
+                }
             st.query_params["id"] = arxiv_id
+            _sync_format_query_param(output_format)
             status.update(label=f"Converted arXiv:{arxiv_id}", state="complete", expanded=False)
             st.rerun()
         else:
-            st.session_state.result_markdown = None
+            st.session_state.result_output = None
+            st.session_state.preview_markdown = None
             st.session_state.error_message = (
                 f"Could not convert arXiv:{arxiv_id}. Both LaTeX source and PDF fallback failed — "
                 "check that the paper ID exists and try again."
@@ -1251,11 +1904,15 @@ def run_conversion():
 
 
 def render_results():
-    markdown = st.session_state.result_markdown
+    output_text = st.session_state.result_output
+    preview_md = st.session_state.preview_markdown
+    output_format = st.session_state.output_format
+    is_org = output_format == "org"
+
     arxiv_id = st.session_state.arxiv_id
     meta = st.session_state.paper_meta
     proc_logger = st.session_state.process_logger
-    stats = compute_markdown_stats(markdown)
+    stats = compute_markdown_stats(output_text)
 
     with st.container(key="result_header"):
         title = meta["title"] if meta and meta.get("title") else f"arXiv:{arxiv_id}"
@@ -1278,10 +1935,17 @@ def render_results():
         else:
             source_pill = '<span class="pill tex">✓ Converted from TeX source</span>'
 
+        fmt_pill = (
+            '<span class="pill fmt-org">Org-mode</span>'
+            if is_org
+            else '<span class="pill fmt-md">Markdown</span>'
+        )
+
         safe_id = html.escape(arxiv_id)
         abs_url = f"https://arxiv.org/abs/{safe_id}"
         pills_html = (
             f'<div class="meta-pills">'
+            f'{fmt_pill}'
             f'{source_pill}'
             f'<span class="pill">{stats["words"]} words</span>'
             f'<span class="pill">{stats["tokens"]} tokens</span>'
@@ -1292,16 +1956,21 @@ def render_results():
         )
         st.markdown(pills_html, unsafe_allow_html=True)
 
+        copy_label = "Copy Org-mode" if is_org else "Copy Markdown"
+        dl_label = "Download .org" if is_org else "Download .md"
+        dl_ext = "org" if is_org else "md"
+        dl_mime = "text/x-org" if is_org else "text/markdown"
+
         col_copy, col_dl, col_reset = st.columns([1.4, 1.4, 1.0], gap="small")
         with col_copy:
-            render_copy_button(markdown)
+            render_copy_button(output_text, label=copy_label)
         with col_dl:
             file_slug = arxiv_id.replace('/', '_')
             st.download_button(
-                "Download .md",
-                data=markdown,
-                file_name=f"arxiv-{file_slug}.md",
-                mime="text/markdown",
+                dl_label,
+                data=output_text,
+                file_name=f"arxiv-{file_slug}.{dl_ext}",
+                mime=dl_mime,
                 type="primary",
                 width="stretch",
             )
@@ -1309,14 +1978,25 @@ def render_results():
             if st.button("Reset", type="secondary", width="stretch"):
                 _reset_to_home()
 
-    tab_preview, tab_raw, tab_logs = st.tabs(["Preview", "Raw Markdown", "Conversion Log"])
+    raw_tab_label = "Raw Org-mode" if is_org else "Raw Markdown"
+    tab_preview, tab_raw, tab_logs = st.tabs(["Preview", raw_tab_label, "Conversion Log"])
 
     with tab_preview:
         with st.container(key="preview_card"):
-            st.markdown(markdown)
+            if is_org:
+                st.markdown(
+                    '<div class="preview-org-note">'
+                    'Showing rendered document preview. Switch to <strong>Raw Org-mode</strong> or click '
+                    '<strong>Download .org</strong> for native Emacs <code>#+TITLE</code>, '
+                    '<code>* Heading</code>, and Org table syntax.'
+                    '</div>',
+                    unsafe_allow_html=True,
+                )
+            st.markdown(preview_md if preview_md else output_text)
 
     with tab_raw:
-        st.code(markdown, language="markdown", wrap_lines=True, height=580)
+        code_lang = "org" if is_org else "markdown"
+        st.code(output_text, language=code_lang, wrap_lines=True, height=580)
 
     with tab_logs:
         logs_html = proc_logger.get_logs_html()
@@ -1329,23 +2009,34 @@ def render_results():
 def main():
     _init_state()
 
+    output_format = st.session_state.output_format
+    is_org = output_format == "org"
     is_landing = (
-        st.session_state.result_markdown is None
+        st.session_state.result_output is None
         and not st.session_state.trigger_convert
     )
-    inject_styles(compact_top=not is_landing)
+    inject_styles(compact_top=not is_landing, output_format=output_format)
+
+    badge_cls = "brand-badge org" if is_org else "brand-badge"
+    compact_badge_cls = "compact-brand-badge org" if is_org else "compact-brand-badge"
+    target_name = "Org-mode" if is_org else "Markdown"
 
     if is_landing:
+        hero_sub = (
+            "Paste a paper link or ID to extract structured sections, LaTeX fragments, and Org tables ready for Emacs."
+            if is_org
+            else "Paste a paper link or ID to extract structured sections, LaTeX math, and tables ready for notes or LLMs."
+        )
         st.markdown(
-            """
+            f"""
             <div class="hero-wrap">
                 <div class="brand-pill">
-                    <span class="brand-badge">arXiv</span>
-                    <span>→ Markdown</span>
+                    <span class="{badge_cls}">arXiv</span>
+                    <span>→ {target_name}</span>
                 </div>
-                <h1 class="hero-title">Convert any arXiv paper to clean Markdown</h1>
+                <h1 class="hero-title">Convert any arXiv paper to clean {target_name}</h1>
                 <p class="hero-subtitle">
-                    Paste a paper link or ID to extract structured sections, LaTeX math, and tables ready for notes or LLMs.
+                    {hero_sub}
                 </p>
             </div>
             """,
@@ -1353,11 +2044,11 @@ def main():
         )
     else:
         st.markdown(
-            """
+            f"""
             <div class="compact-topbar">
                 <div class="compact-brand">
-                    <span class="compact-brand-badge">arXiv</span>
-                    <span>→ Markdown</span>
+                    <span class="{compact_badge_cls}">arXiv</span>
+                    <span>→ {target_name}</span>
                 </div>
                 <span class="compact-tagline">Paste another URL or ID anytime</span>
             </div>
@@ -1393,12 +2084,12 @@ def main():
                     <p class="feature-desc">Downloads the original LaTeX archive and resolves <code>\\input</code> files before converting.</p>
                 </div>
                 <div class="feature-item">
-                    <p class="feature-title">Clean math &amp; tables</p>
-                    <p class="feature-desc">Outputs standard <code>$</code> equations and pipe tables for Obsidian, Notion, and LLMs.</p>
+                    <p class="feature-title">Markdown &amp; Org-mode</p>
+                    <p class="feature-desc">Outputs standard <code>$</code> math &amp; pipe tables or Emacs <code>#+TITLE</code>, LaTeX fragments &amp; Org tables.</p>
                 </div>
                 <div class="feature-item">
                     <p class="feature-title">Automatic PDF fallback</p>
-                    <p class="feature-desc">Seamlessly extracts Markdown from the PDF whenever TeX source is unavailable.</p>
+                    <p class="feature-desc">Seamlessly extracts Markdown or Org-mode from the PDF whenever TeX source is unavailable.</p>
                 </div>
             </div>
             """,
@@ -1408,7 +2099,7 @@ def main():
 
     if st.session_state.trigger_convert:
         run_conversion()
-    elif st.session_state.result_markdown is not None:
+    elif st.session_state.result_output is not None:
         render_results()
 
 
