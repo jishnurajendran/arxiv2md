@@ -7,9 +7,11 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import threading
 import time
 import xml.etree.ElementTree as ET
 from typing import Callable, Dict, List, Optional, Tuple
+from urllib.parse import urlencode
 
 import requests
 import streamlit as st
@@ -866,6 +868,315 @@ def compute_markdown_stats(markdown: str) -> Dict[str, str]:
     }
 
 
+_DEFAULT_GITHUB_REPO = "jishnurajendran/arxiv2md"
+_APP_BASE_URL = "https://arxiv2md-0007.streamlit.app"
+
+
+def _get_github_config() -> Tuple[Optional[str], str]:
+    """Read optional GITHUB_TOKEN and GITHUB_REPO from Streamlit secrets or env."""
+    token: Optional[str] = None
+    repo = _DEFAULT_GITHUB_REPO
+    try:
+        token_val = st.secrets.get("GITHUB_TOKEN")
+        if token_val:
+            token = str(token_val).strip()
+        repo_val = st.secrets.get("GITHUB_REPO")
+        if repo_val:
+            repo = str(repo_val).strip()
+    except Exception:
+        pass
+    if not token:
+        env_tok = os.environ.get("GITHUB_TOKEN", "").strip()
+        token = env_tok or None
+    env_repo = os.environ.get("GITHUB_REPO", "").strip()
+    if env_repo:
+        repo = env_repo
+    return token, repo
+
+
+@st.cache_resource
+def _get_reported_cache() -> set:
+    """In-memory deduplication cache across runs in this server process."""
+    return set()
+
+
+def _strip_fenced_code(text: str) -> str:
+    return re.sub(r'```[\s\S]*?```', '', text)
+
+
+def audit_conversion_output(
+    arxiv_id: str,
+    output_format: str,
+    used_tex: bool,
+    output_text: Optional[str],
+    preview_markdown: Optional[str],
+    process_logger: ProcessLogger,
+) -> List[Dict[str, str]]:
+    """Run fast heuristic checks to catch silent LaTeX, table, or HTML rendering issues."""
+    findings: List[Dict[str, str]] = []
+
+    if not output_text or not output_text.strip():
+        tail = "\n".join(f"[{lvl.upper()}] {msg}" for lvl, msg, _ in process_logger.entries[-5:])
+        findings.append({
+            "code": "conversion_failed",
+            "summary": "Conversion returned empty output.",
+            "snippet": tail[:200],
+        })
+        return findings
+
+    if not used_tex:
+        warn_lines = [
+            f"[{lvl.upper()}] {msg}"
+            for lvl, msg, _ in process_logger.entries
+            if lvl in ("warning", "error")
+        ]
+        findings.append({
+            "code": "pdf_fallback",
+            "summary": "TeX source conversion fell back to PDF extraction.",
+            "snippet": "\n".join(warn_lines[-3:])[:200],
+        })
+
+    prev = preview_markdown or ""
+    prev_no_code = _strip_fenced_code(prev)
+
+    # 1. KaTeX-unsupported macros or bare & inside display math
+    katex_bad_re = re.compile(
+        r'\\(?:mbox(?=\s*\{)|nonumber\b|notag\b|begin\{(?:eqnarray|split)\b|footnotesize\b|scriptsize\b|intertext\b|hdashline\b)'
+    )
+    math_issues: List[str] = []
+    for m in re.finditer(r'\$\$(.*?)\$\$|(?<!\$)\$(?!\$)([^$\n]+?)(?<!\$)\$(?!\$)', prev_no_code, re.DOTALL):
+        body = m.group(1) if m.group(1) is not None else m.group(2)
+        if katex_bad_re.search(body):
+            math_issues.append(body.strip()[:160])
+            break
+        if m.group(1) is not None and '&' in body and r'\begin{' not in body:
+            math_issues.append(body.strip()[:160])
+            break
+    if math_issues:
+        findings.append({
+            "code": "katex_unsupported_macro",
+            "summary": "Preview math contains KaTeX-unsupported commands or bare alignment.",
+            "snippet": math_issues[0][:200],
+        })
+
+    # 2. Unbalanced standalone $$ lines
+    standalone_dd = re.findall(r'^\$\$\s*$', prev_no_code, re.M)
+    if len(standalone_dd) % 2 != 0:
+        findings.append({
+            "code": "unbalanced_display_math",
+            "summary": f"Odd count ({len(standalone_dd)}) of standalone $$ display-math fences.",
+            "snippet": "",
+        })
+
+    # 3. Unparsed raw LaTeX table text outside code & display math
+    prev_no_math = re.sub(r'\$\$.*?\$\$', '', prev_no_code, flags=re.DOTALL)
+    for ln in prev_no_math.splitlines():
+        stripped = ln.strip()
+        if not stripped or stripped.startswith('|'):
+            continue
+        has_colspec = bool(re.search(r'\b[lcr]{2,}\|[lcr|]{3,}\b', stripped))
+        has_tbl_macro = bool(re.search(r'\\(?:multicolumn|multirow|toprule|midrule|bottomrule)\b', stripped))
+        has_tex_row = (
+            not re.match(r'^[-*+]\s|^\d+\.\s', stripped)
+            and len(re.findall(r'(?<!\\)\s&\s', stripped)) >= 2
+            and stripped.endswith('\\')
+        )
+        if has_colspec or has_tbl_macro or has_tex_row:
+            findings.append({
+                "code": "unparsed_latex_table",
+                "summary": "Raw LaTeX tabular syntax leaked into rendered output.",
+                "snippet": stripped[:200],
+            })
+            break
+
+    # 4. Raw HTML leaks
+    if re.search(r'`<!--\s*-->`\{=html\}', prev_no_code):
+        findings.append({
+            "code": "raw_html_leak",
+            "summary": "Pandoc raw-HTML spacer (`<!-- -->`{=html}) leaked into Markdown.",
+            "snippet": "`<!-- -->`{=html}",
+        })
+    else:
+        prev_no_inline_code = re.sub(r'`[^`\n]+`', '', prev_no_code)
+        m_html = re.search(r'(?:<(?:table|math|sup|u)\b[^>]*>|<!--[^>]*-->)', prev_no_inline_code, re.IGNORECASE)
+        if m_html:
+            idx = max(0, m_html.start() - 30)
+            findings.append({
+                "code": "raw_html_leak",
+                "summary": "Raw HTML tags or comments appeared in rendered Preview text.",
+                "snippet": prev_no_inline_code[idx:idx + 180].strip()[:200],
+            })
+
+    # 5. Nested display-math delimiters in Org-mode
+    if output_format == "org":
+        m_org = re.search(r'\\\[\s*\\begin\{(?:equation|align|gather|multline|eqnarray)\*?\}', output_text)
+        if m_org:
+            findings.append({
+                "code": "nested_org_math",
+                "summary": "Org output contains invalid \\[\\begin{...}\\] nested math.",
+                "snippet": output_text[max(0, m_org.start() - 20):m_org.end() + 100][:200],
+            })
+
+    return findings
+
+
+def build_issue_payload(
+    arxiv_id: str,
+    output_format: str,
+    used_tex: bool,
+    findings: List[Dict[str, str]],
+    log_entries: List[Tuple[str, str, str]],
+    user_note: str = "",
+    is_auto: bool = True,
+) -> Tuple[str, str, List[str]]:
+    """Build GitHub Issue (title, body, labels) for auto or user reports."""
+    if is_auto:
+        codes = ", ".join(f["code"] for f in findings) if findings else "issue"
+        title = f"[auto] arXiv:{arxiv_id} — {codes}"[:120]
+        labels = ["auto-report"]
+    else:
+        clean_note = re.sub(r'\s+', ' ', user_note).strip()
+        short_note = (clean_note[:60] + "…") if len(clean_note) > 60 else (clean_note or "Rendering issue")
+        title = f"[user] arXiv:{arxiv_id} ({output_format}) — {short_note}"[:120]
+        labels = ["user-report"]
+
+    ts_utc = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())
+    source_label = "TeX source" if used_tex else "PDF fallback"
+    app_link = f"{_APP_BASE_URL}/?id={arxiv_id}" + ("&format=org" if output_format == "org" else "")
+
+    lines = [
+        f"**Paper:** [`arXiv:{arxiv_id}`](https://arxiv.org/abs/{arxiv_id}) · [Open in app]({app_link})",
+        f"**Format:** `{output_format}` · **Source:** `{source_label}` · **Pandoc:** `{_get_pandoc_version_str()}`",
+        f"**Reported:** {ts_utc}",
+        "",
+    ]
+    if user_note.strip():
+        lines.extend(["### User Note", user_note.strip(), ""])
+
+    if findings:
+        lines.append("### Detected Findings")
+        for f in findings:
+            lines.append(f"- **`{f['code']}`**: {f['summary']}")
+            if f.get("snippet"):
+                lines.append(f"  ```text\n  {f['snippet'][:200]}\n  ```")
+        lines.append("")
+
+    log_tail = log_entries[-25:]
+    if log_tail:
+        log_body = "\n".join(f"[{ts}] {lvl.upper():7s} {msg}" for lvl, msg, ts in log_tail)
+        lines.extend([
+            "<details>",
+            "<summary>Conversion Log</summary>",
+            "",
+            "```text",
+            log_body,
+            "```",
+            "</details>",
+        ])
+
+    return title, "\n".join(lines), labels
+
+
+def submit_github_issue(
+    token: Optional[str],
+    repo: str,
+    title: str,
+    body: str,
+    labels: List[str],
+    dedupe_arxiv_id: Optional[str] = None,
+) -> Tuple[bool, str]:
+    """Create a GitHub issue via REST API; returns (ok, url_or_reason)."""
+    if not token:
+        return False, "not_configured"
+
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    base_url = f"https://api.github.com/repos/{repo}/issues"
+
+    try:
+        if dedupe_arxiv_id:
+            resp = requests.get(
+                base_url,
+                headers=headers,
+                params={"state": "open", "per_page": 50},
+                timeout=6,
+            )
+            if resp.status_code == 200:
+                needle = f"arXiv:{dedupe_arxiv_id}"
+                for issue in resp.json():
+                    ititle = str(issue.get("title", ""))
+                    if "[auto]" in ititle and needle in ititle:
+                        return True, "already_reported"
+
+        payload: Dict[str, object] = {"title": title, "body": body, "labels": labels}
+        post_resp = requests.post(base_url, headers=headers, json=payload, timeout=8)
+        if post_resp.status_code == 422:
+            # Retry without labels in case repo lacks the label and token can't create labels
+            post_resp = requests.post(
+                base_url,
+                headers=headers,
+                json={"title": title, "body": body},
+                timeout=8,
+            )
+        if post_resp.status_code in (200, 201):
+            return True, str(post_resp.json().get("html_url", ""))
+        logger.warning("GitHub issue creation failed (%s): %s", post_resp.status_code, post_resp.text[:200])
+        return False, f"HTTP {post_resp.status_code}"
+    except Exception as exc:
+        logger.warning("GitHub issue reporting error: %s", exc)
+        return False, str(exc)
+
+
+def auto_report_async(
+    arxiv_id: str,
+    output_format: str,
+    used_tex: bool,
+    output_text: Optional[str],
+    preview_markdown: Optional[str],
+    process_logger: ProcessLogger,
+) -> List[Dict[str, str]]:
+    """Audit conversion output and asynchronously file a deduplicated GitHub issue if needed."""
+    findings = audit_conversion_output(
+        arxiv_id=arxiv_id,
+        output_format=output_format,
+        used_tex=used_tex,
+        output_text=output_text,
+        preview_markdown=preview_markdown,
+        process_logger=process_logger,
+    )
+    if not findings:
+        return []
+
+    token, repo = _get_github_config()
+    if not token:
+        return findings
+
+    cache = _get_reported_cache()
+    cache_key = (arxiv_id, tuple(sorted(f["code"] for f in findings)))
+    if cache_key in cache:
+        return findings
+    cache.add(cache_key)
+
+    log_snapshot = list(process_logger.entries)
+    title, body, labels = build_issue_payload(
+        arxiv_id=arxiv_id,
+        output_format=output_format,
+        used_tex=used_tex,
+        findings=findings,
+        log_entries=log_snapshot,
+        is_auto=True,
+    )
+    threading.Thread(
+        target=submit_github_issue,
+        args=(token, repo, title, body, labels, arxiv_id),
+        daemon=True,
+    ).start()
+    return findings
+
+
 def inject_styles(compact_top: bool, output_format: str = "markdown"):
     top_pad = "1.25rem" if compact_top else "3.25rem"
     is_org = output_format == "org"
@@ -1247,8 +1558,9 @@ button[data-testid="stBaseButton-primary"]:active {{
     background: rgba(179, 27, 27, 0.14);
 }}
 
-/* Secondary buttons in result header */
-.st-key-result_header button[data-testid="stBaseButton-secondary"] {{
+/* Secondary buttons & Report issue popover in result header */
+.st-key-result_header button[data-testid="stBaseButton-secondary"],
+.st-key-result_header [data-testid="stPopover"] > button {{
     background: var(--surface) !important;
     border: 1px solid var(--border-strong) !important;
     color: var(--text) !important;
@@ -1256,7 +1568,8 @@ button[data-testid="stBaseButton-primary"]:active {{
     font-weight: 500 !important;
     min-height: 40px !important;
 }}
-.st-key-result_header button[data-testid="stBaseButton-secondary"]:hover {{
+.st-key-result_header button[data-testid="stBaseButton-secondary"]:hover,
+.st-key-result_header [data-testid="stPopover"] > button:hover {{
     border-color: var(--text-secondary) !important;
     background: var(--surface-muted) !important;
 }}
@@ -1913,6 +2226,14 @@ def _switch_output_format(new_format: str):
                     "preview_markdown": preview_md,
                     "used_fallback": used_fallback,
                 }
+                auto_report_async(
+                    arxiv_id=arxiv_id,
+                    output_format=new_format,
+                    used_tex=not used_fallback,
+                    output_text=converted,
+                    preview_markdown=preview_md,
+                    process_logger=proc_logger,
+                )
                 st.rerun()
 
         # Fallback if raw source wasn't cached
@@ -2060,11 +2381,27 @@ def run_conversion():
                     "preview_markdown": preview_md,
                     "used_fallback": not used_tex,
                 }
+            auto_report_async(
+                arxiv_id=arxiv_id,
+                output_format=output_format,
+                used_tex=used_tex,
+                output_text=output_text,
+                preview_markdown=preview_md,
+                process_logger=proc_logger,
+            )
             st.query_params["id"] = arxiv_id
             _sync_format_query_param(output_format)
             status.update(label=f"Converted arXiv:{arxiv_id}", state="complete", expanded=False)
             st.rerun()
         else:
+            auto_report_async(
+                arxiv_id=arxiv_id,
+                output_format=output_format,
+                used_tex=False,
+                output_text=None,
+                preview_markdown=None,
+                process_logger=proc_logger,
+            )
             st.session_state.result_output = None
             st.session_state.preview_markdown = None
             st.session_state.error_message = (
@@ -2133,7 +2470,7 @@ def render_results():
         dl_ext = "org" if is_org else "md"
         dl_mime = "text/x-org" if is_org else "text/markdown"
 
-        col_copy, col_dl, col_reset = st.columns([1.4, 1.4, 1.0], gap="small")
+        col_copy, col_dl, col_report, col_reset = st.columns([1.35, 1.35, 1.05, 0.85], gap="small")
         with col_copy:
             render_copy_button(output_text, label=copy_label)
         with col_dl:
@@ -2146,6 +2483,44 @@ def render_results():
                 type="primary",
                 width="stretch",
             )
+        with col_report:
+            with st.popover("Report issue", width="stretch"):
+                st.caption("Flag a broken equation, table, or formatting issue on this paper.")
+                user_note = st.text_area(
+                    "What looked wrong? (optional)",
+                    placeholder="e.g. Table 2 columns are shifted, or equation 4 shows raw LaTeX...",
+                    height=84,
+                    key=f"report_note_{arxiv_id}_{output_format}",
+                )
+                token, repo = _get_github_config()
+                findings = audit_conversion_output(
+                    arxiv_id=arxiv_id,
+                    output_format=output_format,
+                    used_tex=not st.session_state.used_fallback,
+                    output_text=output_text,
+                    preview_markdown=preview_md,
+                    process_logger=proc_logger,
+                )
+                title, body, labels = build_issue_payload(
+                    arxiv_id=arxiv_id,
+                    output_format=output_format,
+                    used_tex=not st.session_state.used_fallback,
+                    findings=findings,
+                    log_entries=list(proc_logger.entries),
+                    user_note=user_note,
+                    is_auto=False,
+                )
+                if token:
+                    if st.button("Send report", type="primary", width="stretch", key=f"send_rep_{arxiv_id}_{output_format}"):
+                        ok, info = submit_github_issue(token, repo, title, body, labels)
+                        if ok:
+                            st.success(f"Reported! [View issue ↗]({info})")
+                        else:
+                            st.error(f"Could not submit report ({info}).")
+                else:
+                    short_body = body[:1800] + ("\n\n...(truncated)" if len(body) > 1800 else "")
+                    prefilled_url = f"https://github.com/{repo}/issues/new?{urlencode({'title': title, 'body': short_body})}"
+                    st.link_button("Open GitHub Issue ↗", prefilled_url, type="primary", width="stretch")
         with col_reset:
             if st.button("Reset", type="secondary", width="stretch"):
                 _reset_to_home()
