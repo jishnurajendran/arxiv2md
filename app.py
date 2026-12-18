@@ -1,3 +1,4 @@
+import gzip
 import html
 import json
 import logging
@@ -61,9 +62,9 @@ BARE_ARXIV_ID_PATTERN = re.compile(
 TEX_MAIN_CANDIDATES = ['main.tex', 'ms.tex', 'paper.tex', 'article.tex', 'root.tex', 'text.tex']
 
 EXAMPLE_PAPERS = [
-    ("Attention", "1706.03762"),
-    ("LoRA", "2106.09685"),
-    ("DeepSeek-R1", "2501.12948"),
+    ("Parrondo Walks", "1702.05927"),
+    ("Light-Matter", "2101.12545"),
+    ("AC-Driven TLS", "2203.03410"),
 ]
 
 
@@ -185,31 +186,51 @@ def download_file(url: str, dest_path: str, process_logger: ProcessLogger, timeo
 
 
 def extract_archive(archive_path: str, extract_dir: str, process_logger: ProcessLogger) -> bool:
+    """Extract a .tar.*/.gz archive or single-file gzip/plain TeX source into extract_dir."""
     try:
         process_logger.log("Extracting source archive")
-        if archive_path.endswith('.tar.gz') or archive_path.endswith('.tgz'):
-            with tarfile.open(archive_path, 'r:gz') as tar:
+        try:
+            with tarfile.open(archive_path, 'r:*') as tar:
                 try:
                     tar.extractall(extract_dir, filter="data")
                 except TypeError:
                     tar.extractall(extract_dir)
-        elif archive_path.endswith('.tar'):
-            with tarfile.open(archive_path, 'r') as tar:
-                try:
-                    tar.extractall(extract_dir, filter="data")
-                except TypeError:
-                    tar.extractall(extract_dir)
-        elif archive_path.endswith('.gz'):
-            import gzip
+            process_logger.log("Source archive extracted", "success")
+            return True
+        except (tarfile.TarError, EOFError, OSError):
+            pass
+
+        try:
             with gzip.open(archive_path, 'rb') as f_in:
-                out_path = os.path.join(extract_dir, os.path.basename(archive_path)[:-3])
+                raw = f_in.read()
+            if raw and not raw.lstrip().startswith(b'%PDF'):
+                out_path = os.path.join(extract_dir, 'main.tex')
                 with open(out_path, 'wb') as f_out:
-                    shutil.copyfileobj(f_in, f_out)
-        else:
-            process_logger.log(f"Unknown archive format: {archive_path}", "error")
-            return False
-        process_logger.log("Source archive extracted", "success")
-        return True
+                    f_out.write(raw)
+                process_logger.log("Extracted single gzipped TeX source", "success")
+                return True
+        except (gzip.BadGzipFile, EOFError, OSError):
+            pass
+
+        try:
+            with open(archive_path, 'rb') as f_in:
+                raw = f_in.read()
+            head = raw[:4096]
+            if (
+                raw
+                and not raw.lstrip().startswith(b'%PDF')
+                and any(tok in head for tok in (b'\\documentclass', b'\\documentstyle', b'\\begin{document}'))
+            ):
+                out_path = os.path.join(extract_dir, 'main.tex')
+                with open(out_path, 'wb') as f_out:
+                    f_out.write(raw)
+                process_logger.log("Copied uncompressed single TeX source", "success")
+                return True
+        except OSError:
+            pass
+
+        process_logger.log("Extraction failed: unsupported or unreadable source archive", "warning")
+        return False
     except Exception as e:
         process_logger.log(f"Extraction failed: {e}", "error")
         return False
@@ -455,12 +476,88 @@ def _clean_markdown_tables(markdown: str) -> str:
     return "\n".join(out)
 
 
+_KATEX_MACRO_RE = re.compile(r'\\(comm|acomm|ketbra|Tr)(?![A-Za-z])')
+
+
+def _extract_braced_arg(s: str, start: int) -> Optional[Tuple[str, int]]:
+    """Extract a balanced {...} argument starting at or after whitespace from start."""
+    n = len(s)
+    i = start
+    while i < n and s[i].isspace():
+        i += 1
+    if i >= n or s[i] != '{':
+        return None
+    depth = 1
+    j = i + 1
+    while j < n:
+        ch = s[j]
+        if ch in ('{', '}'):
+            k = j - 1
+            bs = 0
+            while k >= i + 1 and s[k] == '\\':
+                bs += 1
+                k -= 1
+            if bs % 2 == 0:
+                depth += 1 if ch == '{' else -1
+                if depth == 0:
+                    return s[i + 1:j], j + 1
+        j += 1
+    return None
+
+
+def _normalize_katex_macros(expr: str) -> str:
+    """Rewrite unsupported physics/dsfont/bbm/mbox macros into KaTeX-safe LaTeX."""
+    expr = re.sub(r'\\mbox(?=\s*\{)', r'\\text', expr)
+    expr = re.sub(r'\\(?:mathds|mathbbm)(?=\s*\{)', r'\\mathbb', expr)
+    out: List[str] = []
+    pos = 0
+    while pos < len(expr):
+        m = _KATEX_MACRO_RE.search(expr, pos)
+        if not m:
+            out.append(expr[pos:])
+            break
+        out.append(expr[pos:m.start()])
+        cmd = m.group(1)
+        after = m.end()
+        if cmd in ('comm', 'acomm'):
+            arg1 = _extract_braced_arg(expr, after)
+            arg2 = _extract_braced_arg(expr, arg1[1]) if arg1 else None
+            if arg1 and arg2:
+                a1 = _normalize_katex_macros(arg1[0])
+                a2 = _normalize_katex_macros(arg2[0])
+                out.append(f"[{a1}, {a2}]" if cmd == 'comm' else f"\\{{{a1}, {a2}\\}}")
+                pos = arg2[1]
+                continue
+        elif cmd == 'ketbra':
+            arg1 = _extract_braced_arg(expr, after)
+            if arg1:
+                arg2 = _extract_braced_arg(expr, arg1[1])
+                a1 = _normalize_katex_macros(arg1[0])
+                a2 = _normalize_katex_macros(arg2[0]) if arg2 else a1
+                out.append(f"\\ket{{{a1}}}\\bra{{{a2}}}")
+                pos = arg2[1] if arg2 else arg1[1]
+                continue
+        elif cmd == 'Tr':
+            arg1 = _extract_braced_arg(expr, after)
+            if arg1:
+                a1 = _normalize_katex_macros(arg1[0])
+                out.append(f"\\operatorname{{Tr}}({a1})")
+                pos = arg1[1]
+                continue
+            out.append(r'\operatorname{Tr}')
+            pos = after
+            continue
+        out.append(m.group(0))
+        pos = after
+    return "".join(out)
+
+
 def _clean_katex_math_body(body: str) -> str:
     """Clean TeX comments, unsupported macros, split envs, and indentation for KaTeX/CommonMark."""
     body = re.sub(r'(?m)^\s*%.*(?:\r?\n)?', '', body)
     body = re.sub(r'\\label\{[^}]*\}', '', body)
     body = re.sub(r'\\(?:nonumber|notag)\b', '', body)
-    body = re.sub(r'\\mbox(?=\s*\{)', r'\\text', body)
+    body = _normalize_katex_macros(body)
     body = re.sub(
         r'\\(?:tiny|scriptsize|footnotesize|small|normalsize|large|Large|LARGE|huge|Huge)\b',
         '',
@@ -509,9 +606,9 @@ def _normalize_markdown_math(markdown: str) -> str:
         return f"\n\n$$\n{cleaned_body}\n$$\n\n"
 
     markdown = re.sub(r'[ \t]*\$\$(.*?)\$\$[ \t]*', _clean_display_math, markdown, flags=re.DOTALL)
-    # Normalize \mbox{...} inside inline $...$ spans as well
+    # Normalize unsupported physics/dsfont/bbm/mbox macros inside inline $...$ spans as well
     markdown = _INLINE_MATH_IN_CELL_RE.sub(
-        lambda m: f"${re.sub(r'\\mbox(?=\s*\{)', r'\\text', m.group(1))}$",
+        lambda m: f"${_normalize_katex_macros(m.group(1))}$",
         markdown,
     )
     # Strip Pandoc raw-HTML spacer comments (e.g. `<!-- -->`{=html})
@@ -2615,7 +2712,7 @@ def main():
                 )
 
     if is_landing:
-        st.markdown('<p class="examples-caption">Or try a landmark paper in one click:</p>', unsafe_allow_html=True)
+        st.markdown('<p class="examples-caption">Or try a sample paper in one click:</p>', unsafe_allow_html=True)
         with st.container(key="examples_row"):
             cols = st.columns(len(EXAMPLE_PAPERS), gap="small")
             for col, (label, pid) in zip(cols, EXAMPLE_PAPERS):
