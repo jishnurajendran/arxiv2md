@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 import gzip
 import html
 import json
@@ -1353,12 +1354,14 @@ div[data-testid="stElementContainer"]:has(iframe[height="0"]),
     margin-bottom: 1.5rem;
 }}
 .st-key-landing_brand_home_btn {{
+    width: 100% !important;
     display: flex !important;
     justify-content: center !important;
     margin-bottom: 0 !important;
 }}
 .st-key-landing_brand_home_btn .stButton {{
     width: auto !important;
+    margin: 0 auto !important;
 }}
 .st-key-landing_brand_home_btn button[data-testid="stBaseButton-secondary"] {{
     background: var(--surface) !important;
@@ -1425,11 +1428,15 @@ div[data-testid="stElementContainer"]:has(iframe[height="0"]),
 .st-key-compact_topbar [data-testid="stHorizontalBlock"] {{
     align-items: center !important;
 }}
-.st-key-brand_home_btn,
+.st-key-brand_home_btn {{
+    width: fit-content !important;
+}}
 .st-key-brand_home_btn .stButton {{
     width: auto !important;
 }}
 .st-key-brand_home_btn button[data-testid="stBaseButton-secondary"] {{
+    width: auto !important;
+    justify-content: flex-start !important;
     background: transparent !important;
     border: none !important;
     box-shadow: none !important;
@@ -1856,6 +1863,22 @@ button[data-testid="stBaseButton-primary"]:active {{
     .st-key-preview_card {{
         padding: 1.25rem 1.1rem !important;
     }}
+}}
+.app-footer {{
+    margin-top: 2.5rem;
+    padding-top: 1rem;
+    border-top: 1px solid var(--border);
+    text-align: center;
+    font-size: 0.78rem;
+    color: var(--text-muted);
+}}
+.app-footer a {{
+    color: var(--text-secondary);
+    text-decoration: none;
+}}
+.app-footer a:hover {{
+    color: var(--accent);
+    text-decoration: underline;
 }}
 </style>
 """
@@ -2796,6 +2819,16 @@ def main():
         run_conversion()
     elif st.session_state.result_output is not None:
         render_results()
+
+    st.markdown(
+        '<div class="app-footer">'
+        'Licensed under <a href="https://github.com/jishnurajendran/arxiv2md/blob/main/LICENSE" '
+        'target="_blank" rel="noopener">GNU AGPL-3.0</a> · '
+        '<a href="https://github.com/jishnurajendran/arxiv2md" '
+        'target="_blank" rel="noopener">Source on GitHub</a>'
+        '</div>',
+        unsafe_allow_html=True,
+    )
 
 
 if __name__ == "__main__":
