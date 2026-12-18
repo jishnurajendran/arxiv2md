@@ -249,7 +249,7 @@ def resolve_inputs(main_tex_path: str, process_logger: ProcessLogger, visited: O
     main_tex_path = os.path.abspath(main_tex_path)
     if main_tex_path in visited:
         return ""
-    visited.add(main_tex_path)
+    next_visited = visited | {main_tex_path}
 
     tex_dir = os.path.dirname(main_tex_path)
 
@@ -285,12 +285,33 @@ def resolve_inputs(main_tex_path: str, process_logger: ProcessLogger, visited: O
 
         if included_path and os.path.isfile(included_path):
             process_logger.log(f"Resolving \\input{{{raw_ref}}}")
-            return resolve_inputs(included_path, process_logger, visited)
+            return resolve_inputs(included_path, process_logger, next_visited)
 
         process_logger.log(f"Included file not found: {raw_ref}", "warning")
         return match.group(0)
 
-    return input_pattern.sub(replace_input, content)
+    resolved_lines = []
+    for line in content.splitlines():
+        comment_match = re.search(r'(?<!\\)(?:\\\\)*%', line)
+        code_part = line[:comment_match.start()] if comment_match else line
+        comment_part = line[comment_match.start():] if comment_match else ""
+        if r'\input' in code_part or r'\include' in code_part:
+            resolved_lines.append(input_pattern.sub(replace_input, code_part) + comment_part)
+        else:
+            resolved_lines.append(line)
+
+    return "\n".join(resolved_lines)
+
+
+def _preprocess_tex(tex_content: str) -> str:
+    """Unwrap whole-document wrappers like CJK that block Pandoc's LaTeX parser."""
+    tex_content = re.sub(
+        r'\\begin\{CJK\*?\}(?:\[[^\]]*\])?(?:\{[^}]*\}){1,2}',
+        '',
+        tex_content,
+    )
+    tex_content = re.sub(r'\\end\{CJK\*?\}', '', tex_content)
+    return tex_content
 
 
 _EMPTY_PIPE_ROW_RE = re.compile(r'^\|(?:\s*\|)+\s*$')
@@ -346,25 +367,23 @@ def _clean_markdown_tables(markdown: str) -> str:
 
 
 def _clean_katex_math_body(body: str) -> str:
-    """Strip full-line TeX comments and \\label{...} inside math blocks for KaTeX."""
+    """Clean TeX comments, unsupported size switches, and split envs for KaTeX."""
     body = re.sub(r'(?m)^\s*%.*(?:\r?\n)?', '', body)
     body = re.sub(r'\\label\{[^}]*\}', '', body)
+    body = re.sub(
+        r'\\(?:tiny|scriptsize|footnotesize|small|normalsize|large|Large|LARGE|huge|Huge)\b',
+        '',
+        body,
+    )
+    body = body.replace(r'\begin{split}', r'\begin{aligned}').replace(r'\end{split}', r'\end{aligned}')
+    body = re.sub(r'\\mathrm\s+([A-Za-z]+)', r'\\mathrm{\1}', body)
     return body.strip()
 
 
 def _normalize_markdown_math(markdown: str) -> str:
-    """Normalize LaTeX math delimiters and Pandoc tables into clean Markdown."""
+    """Normalize Pandoc math environments and tables into clean KaTeX-safe Markdown."""
     if not markdown or not markdown.strip():
         return ""
-    # Inline math \( ... \) -> $ ... $
-    markdown = re.sub(r'\\\((.*?)\\\)', lambda m: f"${m.group(1).strip()}$", markdown, flags=re.DOTALL)
-    # Display math \[ ... \] -> $$\n...\n$$
-    markdown = re.sub(
-        r'\\\[(.*?)\\\]',
-        lambda m: f"\n$$\n{_clean_katex_math_body(m.group(1))}\n$$\n",
-        markdown,
-        flags=re.DOTALL,
-    )
     # Convert equation/align/gather (wrapped in $$...$$ or bare) into KaTeX-safe $$ blocks
     env_map = {
         'equation': None,
@@ -382,6 +401,14 @@ def _normalize_markdown_math(markdown: str) -> str:
         markdown = re.sub(wrapped_pat, lambda m: _fmt_env(m.group(2)), markdown, flags=re.DOTALL)
         bare_pat = rf'\\begin\{{{env}(\*?)\}}(.*?)\\end\{{{env}\1\}}'
         markdown = re.sub(bare_pat, lambda m: _fmt_env(m.group(2)), markdown, flags=re.DOTALL)
+
+    # Clean any remaining $$...$$ display math blocks for KaTeX
+    markdown = re.sub(
+        r'\$\$(.*?)\$\$',
+        lambda m: f"$$\n{_clean_katex_math_body(m.group(1))}\n$$",
+        markdown,
+        flags=re.DOTALL,
+    )
     markdown = _clean_markdown_tables(markdown)
     # Collapse excessive blank lines
     markdown = re.sub(r'\n{3,}', '\n\n', markdown)
@@ -441,9 +468,14 @@ def _normalize_org_output(org_text: str) -> str:
         return ""
     org_text = re.sub(
         r'\\\[\s*(\\begin\{(equation|align|gather|multline|eqnarray)\*?\}.*?\\end\{\2\*?\})\s*\\\]',
-        r'\1',
+        r'\n\n\1\n\n',
         org_text,
         flags=re.DOTALL,
+    )
+    org_text = re.sub(
+        r'([^\n])[ \t]*(\\begin\{(?:equation|align|gather|multline|eqnarray)\*?\})',
+        r'\1\n\n\2',
+        org_text,
     )
     org_text = re.sub(r'\n{3,}', '\n\n', org_text)
     cleaned = org_text.strip()
@@ -566,6 +598,18 @@ def convert_markdown_to_org(
     return header + fallback_body
 
 
+def _clean_pdf_markdown(md_text: str) -> str:
+    """Strip PDF-extractor HTML comments, <br> tags, and replacement chars."""
+    if not md_text or not md_text.strip():
+        return ""
+    md_text = re.sub(r'<!--.*?-->', '', md_text, flags=re.DOTALL)
+    md_text = re.sub(r'<br\s*/?>', '\n', md_text, flags=re.IGNORECASE)
+    md_text = md_text.replace('\ufffd', '')
+    md_text = re.sub(r'\n{3,}', '\n\n', md_text)
+    cleaned = md_text.strip()
+    return (cleaned + '\n') if cleaned else ""
+
+
 def convert_pdf_to_markdown(arxiv_id: str, process_logger: ProcessLogger) -> Optional[str]:
     process_logger.log("Attempting PDF fallback conversion")
     pdf_url = f"https://arxiv.org/pdf/{arxiv_id}.pdf"
@@ -580,10 +624,10 @@ def convert_pdf_to_markdown(arxiv_id: str, process_logger: ProcessLogger) -> Opt
         if pymupdf4llm:
             process_logger.log("Converting PDF to Markdown using pymupdf4llm")
             try:
-                md_text = pymupdf4llm.to_markdown(pdf_path)
-                if md_text and md_text.strip():
+                md_text = _clean_pdf_markdown(pymupdf4llm.to_markdown(pdf_path))
+                if md_text:
                     process_logger.log("PDF to Markdown conversion complete", "success")
-                    return md_text.strip() + '\n'
+                    return md_text
             except Exception as e:
                 process_logger.log(f"pymupdf4llm failed: {e}", "error")
 
@@ -599,8 +643,10 @@ def convert_pdf_to_markdown(arxiv_id: str, process_logger: ProcessLogger) -> Opt
                         md_parts.append(f"## Page {page_num + 1}\n\n{text.strip()}")
                 doc.close()
                 if md_parts:
-                    process_logger.log("PDF to Markdown conversion complete", "success")
-                    return "\n\n".join(md_parts) + '\n'
+                    cleaned_md = _clean_pdf_markdown("\n\n".join(md_parts))
+                    if cleaned_md:
+                        process_logger.log("PDF to Markdown conversion complete", "success")
+                        return cleaned_md
             except Exception as e:
                 process_logger.log(f"PyMuPDF failed: {e}", "error")
 
@@ -628,7 +674,7 @@ def process_arxiv(
                 main_tex = find_main_tex_file(tmpdir, process_logger)
                 if main_tex:
                     process_logger.log("Resolving \\input and \\include commands")
-                    full_tex = resolve_inputs(main_tex, process_logger)
+                    full_tex = _preprocess_tex(resolve_inputs(main_tex, process_logger))
                     if full_tex.strip():
                         if output_format == "org":
                             org_text = convert_tex_to_org(full_tex, process_logger, arxiv_id, meta)
