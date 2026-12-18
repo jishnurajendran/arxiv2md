@@ -454,9 +454,11 @@ def _clean_markdown_tables(markdown: str) -> str:
 
 
 def _clean_katex_math_body(body: str) -> str:
-    """Clean TeX comments, font switches, split envs, and indentation for KaTeX/CommonMark."""
+    """Clean TeX comments, unsupported macros, split envs, and indentation for KaTeX/CommonMark."""
     body = re.sub(r'(?m)^\s*%.*(?:\r?\n)?', '', body)
     body = re.sub(r'\\label\{[^}]*\}', '', body)
+    body = re.sub(r'\\(?:nonumber|notag)\b', '', body)
+    body = re.sub(r'\\mbox(?=\s*\{)', r'\\text', body)
     body = re.sub(
         r'\\(?:tiny|scriptsize|footnotesize|small|normalsize|large|Large|LARGE|huge|Huge)\b',
         '',
@@ -473,14 +475,18 @@ def _normalize_markdown_math(markdown: str) -> str:
     """Normalize Pandoc math environments and tables into clean KaTeX-safe Markdown."""
     if not markdown or not markdown.strip():
         return ""
-    # Convert equation/align/gather (wrapped in $$...$$ or bare) into KaTeX-safe $$ blocks
+    # Convert equation/align/gather/eqnarray/multline (wrapped or bare) into KaTeX-safe $$ blocks
     env_map = {
         'equation': None,
         'align': 'aligned',
         'gather': 'gathered',
+        'eqnarray': 'aligned',
+        'multline': 'gathered',
     }
     for env, katex_env in env_map.items():
-        def _fmt_env(body: str, inner: Optional[str] = katex_env) -> str:
+        def _fmt_env(body: str, inner: Optional[str] = katex_env, src_env: str = env) -> str:
+            if src_env == 'eqnarray':
+                body = re.sub(r'&\s*([=+\-<>]|\\[A-Za-z]+)\s*&', r'&\1 ', body)
             cleaned_body = _clean_katex_math_body(body)
             if not cleaned_body:
                 return ""
@@ -501,6 +507,11 @@ def _normalize_markdown_math(markdown: str) -> str:
         return f"\n\n$$\n{cleaned_body}\n$$\n\n"
 
     markdown = re.sub(r'[ \t]*\$\$(.*?)\$\$[ \t]*', _clean_display_math, markdown, flags=re.DOTALL)
+    # Normalize \mbox{...} inside inline $...$ spans as well
+    markdown = _INLINE_MATH_IN_CELL_RE.sub(
+        lambda m: f"${re.sub(r'\\mbox(?=\s*\{)', r'\\text', m.group(1))}$",
+        markdown,
+    )
     # Strip Pandoc raw-HTML spacer comments (e.g. `<!-- -->`{=html})
     markdown = re.sub(r'`<!--\s*-->`\{=html\}', '', markdown)
     markdown = _clean_markdown_tables(markdown)
