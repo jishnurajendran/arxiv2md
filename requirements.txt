@@ -2,4 +2,4 @@ streamlit>=1.51.0
 requests>=2.31.0
 pymupdf4llm>=0.0.17
 pymupdf>=1.23.0
-pypandoc>=1.14
+pypandoc-binary>=1.14

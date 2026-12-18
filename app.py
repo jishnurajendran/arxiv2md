@@ -16,6 +16,11 @@ import streamlit as st
 
 try:
     import pypandoc
+    _bundled_pandoc = os.path.join(
+        os.path.dirname(os.path.realpath(pypandoc.__file__)), "files", "pandoc"
+    )
+    if os.path.isfile(_bundled_pandoc) and os.access(_bundled_pandoc, os.X_OK):
+        os.environ.setdefault("PYPANDOC_PANDOC", _bundled_pandoc)
 except ImportError:
     pypandoc = None
 
@@ -304,13 +309,19 @@ def resolve_inputs(main_tex_path: str, process_logger: ProcessLogger, visited: O
 
 
 def _preprocess_tex(tex_content: str) -> str:
-    """Unwrap whole-document wrappers like CJK that block Pandoc's LaTeX parser."""
+    """Unwrap CJK wrappers and strip low-level TeX glue primitives for Pandoc compatibility."""
     tex_content = re.sub(
         r'\\begin\{CJK\*?\}(?:\[[^\]]*\])?(?:\{[^}]*\}){1,2}',
         '',
         tex_content,
     )
     tex_content = re.sub(r'\\end\{CJK\*?\}', '', tex_content)
+    tex_content = re.sub(
+        r'\\[hv]skip\s*[-+]?\d*\.?\d+\s*(?:em|ex|pt|bp|in|cm|mm|pc|dd|cc|sp|mu|px)'
+        r'(?:\s+(?:plus|minus)\s*[-+]?\d*\.?\d+\s*(?:em|ex|pt|bp|in|cm|mm|pc|dd|cc|sp|mu|px|fil+))*',
+        ' ',
+        tex_content,
+    )
     return tex_content
 
 
@@ -421,8 +432,17 @@ def _normalize_markdown_math(markdown: str) -> str:
     return (cleaned + '\n') if cleaned else ""
 
 
+def _get_pandoc_version_str() -> str:
+    if pypandoc is not None:
+        try:
+            return str(pypandoc.get_pandoc_version())
+        except Exception:
+            pass
+    return "unknown"
+
+
 def convert_tex_to_markdown(tex_content: str, process_logger: ProcessLogger) -> Optional[str]:
-    process_logger.log("Converting LaTeX to Markdown via Pandoc")
+    process_logger.log(f"Converting LaTeX to Markdown via Pandoc {_get_pandoc_version_str()}")
     pandoc_format = (
         "markdown"
         "-simple_tables-multiline_tables-grid_tables"
@@ -512,7 +532,7 @@ def convert_tex_to_org(
     arxiv_id: str,
     meta: Optional[Dict[str, object]] = None,
 ) -> Optional[str]:
-    process_logger.log("Converting LaTeX to Org-mode via Pandoc")
+    process_logger.log(f"Converting LaTeX to Org-mode via Pandoc {_get_pandoc_version_str()}")
     extra_args = ['--wrap=none', '--strip-comments']
 
     try:
@@ -610,11 +630,12 @@ def convert_markdown_to_org(
 
 
 def _clean_pdf_markdown(md_text: str) -> str:
-    """Strip PDF-extractor HTML comments, <br> tags, and replacement chars."""
+    """Strip PDF-extractor HTML comments, raw sup/u tags, <br> tags, and replacement chars."""
     if not md_text or not md_text.strip():
         return ""
     md_text = re.sub(r'<!--.*?-->', '', md_text, flags=re.DOTALL)
     md_text = re.sub(r'<br\s*/?>', '\n', md_text, flags=re.IGNORECASE)
+    md_text = re.sub(r'</?(?:sup|u)\b[^>]*>', '', md_text, flags=re.IGNORECASE)
     md_text = md_text.replace('\ufffd', '')
     md_text = re.sub(r'\n{3,}', '\n\n', md_text)
     cleaned = md_text.strip()
