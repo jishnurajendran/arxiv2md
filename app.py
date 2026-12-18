@@ -1352,22 +1352,42 @@ div[data-testid="stElementContainer"]:has(iframe[height="0"]),
     text-align: center;
     margin-bottom: 1.5rem;
 }}
-.brand-pill {{
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    padding: 5px 12px 5px 6px;
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 999px;
-    font-size: 0.8125rem;
-    font-weight: 600;
-    color: var(--text-secondary);
-    margin-bottom: 1rem;
-    box-shadow: 0 1px 3px rgba(28, 25, 23, 0.04);
+.st-key-landing_brand_home_btn {{
+    display: flex !important;
+    justify-content: center !important;
+    margin-bottom: 0 !important;
 }}
-.brand-badge {{
-    background: var(--crimson);
+.st-key-landing_brand_home_btn .stButton {{
+    width: auto !important;
+}}
+.st-key-landing_brand_home_btn button[data-testid="stBaseButton-secondary"] {{
+    background: var(--surface) !important;
+    border: 1px solid var(--border) !important;
+    border-radius: 999px !important;
+    padding: 5px 12px 5px 6px !important;
+    min-height: auto !important;
+    height: auto !important;
+    color: var(--text-secondary) !important;
+    box-shadow: 0 1px 3px rgba(28, 25, 23, 0.04) !important;
+    cursor: pointer !important;
+}}
+.st-key-landing_brand_home_btn button[data-testid="stBaseButton-secondary"]:hover {{
+    border-color: var(--accent) !important;
+    color: var(--accent) !important;
+    background: var(--surface) !important;
+}}
+.st-key-landing_brand_home_btn button[data-testid="stBaseButton-secondary"] p {{
+    display: inline-flex !important;
+    align-items: center !important;
+    gap: 8px !important;
+    font-size: 0.8125rem !important;
+    font-weight: 600 !important;
+    margin: 0 !important;
+    line-height: 1.3 !important;
+}}
+.st-key-landing_brand_home_btn button[data-testid="stBaseButton-secondary"] p::before {{
+    content: "arXiv";
+    background: var(--accent);
     color: #FFFFFF;
     padding: 2px 9px;
     border-radius: 999px;
@@ -1377,8 +1397,8 @@ div[data-testid="stElementContainer"]:has(iframe[height="0"]),
     letter-spacing: 0.01em;
     transition: background-color 0.25s ease;
 }}
-.brand-badge.org {{
-    background: var(--teal);
+.st-key-landing_brand_home_btn button[data-testid="stBaseButton-secondary"]:hover p::before {{
+    background: var(--accent-hover);
 }}
 .hero-title {{
     font-family: 'Newsreader', Georgia, serif;
@@ -1399,25 +1419,50 @@ div[data-testid="stElementContainer"]:has(iframe[height="0"]),
 }}
 
 /* Compact top bar when results are shown */
-.compact-topbar {{
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    margin-bottom: 0.5rem;
+.st-key-compact_topbar {{
+    margin-bottom: -0.35rem;
 }}
-.compact-brand {{
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    font-family: 'Newsreader', Georgia, serif;
-    font-size: 1.25rem;
-    font-weight: 700;
-    color: var(--text);
-    letter-spacing: -0.01em;
+.st-key-compact_topbar [data-testid="stHorizontalBlock"] {{
+    align-items: center !important;
 }}
-.compact-brand-badge {{
-    background: var(--crimson);
+.st-key-brand_home_btn,
+.st-key-brand_home_btn .stButton {{
+    width: auto !important;
+}}
+.st-key-brand_home_btn button[data-testid="stBaseButton-secondary"] {{
+    background: transparent !important;
+    border: none !important;
+    box-shadow: none !important;
+    padding: 2px 6px 2px 0 !important;
+    min-height: auto !important;
+    height: auto !important;
+    color: var(--text) !important;
+    cursor: pointer !important;
+}}
+.st-key-brand_home_btn button[data-testid="stBaseButton-secondary"]:hover {{
+    background: transparent !important;
+    border: none !important;
+    color: var(--accent) !important;
+}}
+.st-key-brand_home_btn button[data-testid="stBaseButton-secondary"]:focus-visible {{
+    outline: 2px solid var(--accent) !important;
+    outline-offset: 2px !important;
+    border-radius: 8px !important;
+}}
+.st-key-brand_home_btn button[data-testid="stBaseButton-secondary"] p {{
+    display: inline-flex !important;
+    align-items: center !important;
+    gap: 8px !important;
+    font-family: 'Newsreader', Georgia, serif !important;
+    font-size: 1.25rem !important;
+    font-weight: 700 !important;
+    letter-spacing: -0.01em !important;
+    margin: 0 !important;
+    line-height: 1.2 !important;
+}}
+.st-key-brand_home_btn button[data-testid="stBaseButton-secondary"] p::before {{
+    content: "arXiv";
+    background: var(--accent);
     color: #FFFFFF;
     padding: 2px 9px;
     border-radius: 7px;
@@ -1425,8 +1470,11 @@ div[data-testid="stElementContainer"]:has(iframe[height="0"]),
     font-weight: 700;
     transition: background-color 0.25s ease;
 }}
-.compact-brand-badge.org {{
-    background: var(--teal);
+.st-key-brand_home_btn button[data-testid="stBaseButton-secondary"]:hover p::before {{
+    background: var(--accent-hover);
+}}
+.compact-tagline-wrap {{
+    text-align: right;
 }}
 .compact-tagline {{
     font-size: 0.82rem;
@@ -2661,23 +2709,23 @@ def main():
     )
     inject_styles(compact_top=not is_landing, output_format=output_format)
 
-    badge_cls = "brand-badge org" if is_org else "brand-badge"
-    compact_badge_cls = "compact-brand-badge org" if is_org else "compact-brand-badge"
     target_name = "Org-mode" if is_org else "Markdown"
 
     if is_landing:
+        if st.button(
+            f"→ {target_name}",
+            key="landing_brand_home_btn",
+            type="secondary",
+            help="Back to homepage",
+        ):
+            _reset_to_home()
         hero_sub = (
-            "Paste a paper link or ID to extract structured sections, LaTeX fragments, and Org tables ready for Emacs."
-            if is_org
-            else "Paste a paper link or ID to extract structured sections, LaTeX math, and tables ready for notes or LLMs."
+            "Paste a paper link or ID to extract structured sections, LaTeX math, "
+            "and tables ready for markdown or orgmode notes."
         )
         st.markdown(
             f"""
             <div class="hero-wrap">
-                <div class="brand-pill">
-                    <span class="{badge_cls}">arXiv</span>
-                    <span>→ {target_name}</span>
-                </div>
                 <h1 class="hero-title">Convert any arXiv paper to clean {target_name}</h1>
                 <p class="hero-subtitle">
                     {hero_sub}
@@ -2687,18 +2735,21 @@ def main():
             unsafe_allow_html=True,
         )
     else:
-        st.markdown(
-            f"""
-            <div class="compact-topbar">
-                <div class="compact-brand">
-                    <span class="{compact_badge_cls}">arXiv</span>
-                    <span>→ {target_name}</span>
-                </div>
-                <span class="compact-tagline">Paste another URL or ID anytime</span>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
+        with st.container(key="compact_topbar"):
+            col_brand, col_tag = st.columns([1.2, 1], vertical_alignment="center", gap="small")
+            with col_brand:
+                if st.button(
+                    f"→ {target_name}",
+                    key="brand_home_btn",
+                    type="secondary",
+                    help="Back to homepage",
+                ):
+                    _reset_to_home()
+            with col_tag:
+                st.markdown(
+                    '<div class="compact-tagline-wrap"><span class="compact-tagline">Paste another URL or ID anytime</span></div>',
+                    unsafe_allow_html=True,
+                )
 
     render_url_card(is_landing=is_landing)
 
