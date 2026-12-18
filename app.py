@@ -293,8 +293,62 @@ def resolve_inputs(main_tex_path: str, process_logger: ProcessLogger, visited: O
     return input_pattern.sub(replace_input, content)
 
 
+_EMPTY_PIPE_ROW_RE = re.compile(r'^\|(?:\s*\|)+\s*$')
+_SEP_PIPE_ROW_RE = re.compile(r'^\|(?:\s*:?-+:?\s*\|)+\s*$')
+_ANY_PIPE_ROW_RE = re.compile(r'^\|.*\|\s*$')
+
+
+def _clean_markdown_tables(markdown: str) -> str:
+    """Promote empty pipe-table headers and turn Pandoc table captions into clean Markdown."""
+    lines = markdown.splitlines()
+    n = len(lines)
+    out: List[str] = []
+    i = 0
+
+    while i < n:
+        # Detect a pipe table block starting at line i
+        if (
+            i + 1 < n
+            and _ANY_PIPE_ROW_RE.match(lines[i])
+            and _SEP_PIPE_ROW_RE.match(lines[i + 1])
+        ):
+            table_lines: List[str] = []
+            while i < n and _ANY_PIPE_ROW_RE.match(lines[i]):
+                table_lines.append(lines[i])
+                i += 1
+
+            # If header row is completely empty and a data row exists, promote row 2 to header
+            if len(table_lines) >= 3 and _EMPTY_PIPE_ROW_RE.match(table_lines[0]):
+                table_lines[0], table_lines[2] = table_lines[2], table_lines[0]
+                # Remove the now-empty row at index 2 if it's empty
+                if _EMPTY_PIPE_ROW_RE.match(table_lines[2]):
+                    table_lines.pop(2)
+
+            out.extend(table_lines)
+
+            # Check for a Pandoc table caption immediately or after one blank line
+            cap_idx = i
+            if cap_idx < n and lines[cap_idx].strip() == "":
+                cap_idx += 1
+            if cap_idx < n and re.match(r'^:\s+\S', lines[cap_idx]):
+                cap_text = re.sub(r'^:\s+', '', lines[cap_idx]).strip()
+                cap_text = re.sub(r'\s*\{#[^}]+\}\s*$', '', cap_text).strip()
+                if cap_text:
+                    out.append("")
+                    out.append(f"*{cap_text}*")
+                i = cap_idx + 1
+            continue
+
+        out.append(lines[i])
+        i += 1
+
+    return "\n".join(out)
+
+
 def _normalize_markdown_math(markdown: str) -> str:
-    """Normalize LaTeX math delimiters into pure Markdown $ / $$ delimiters."""
+    """Normalize LaTeX math delimiters and Pandoc tables into clean Markdown."""
+    if not markdown or not markdown.strip():
+        return ""
     # Inline math \( ... \) -> $ ... $
     markdown = re.sub(r'\\\((.*?)\\\)', lambda m: f"${m.group(1).strip()}$", markdown, flags=re.DOTALL)
     # Display math \[ ... \] -> $$\n...\n$$
@@ -305,9 +359,11 @@ def _normalize_markdown_math(markdown: str) -> str:
         markdown = re.sub(wrapped_pat, lambda m: f"\n$$\n{m.group(1).strip()}\n$$\n", markdown, flags=re.DOTALL)
         bare_pat = rf'\\begin\{{{env}\*?\}}(.*?)\\end\{{{env}\*?\}}'
         markdown = re.sub(bare_pat, lambda m: f"\n$$\n{m.group(1).strip()}\n$$\n", markdown, flags=re.DOTALL)
+    markdown = _clean_markdown_tables(markdown)
     # Collapse excessive blank lines
     markdown = re.sub(r'\n{3,}', '\n\n', markdown)
-    return markdown.strip() + '\n'
+    cleaned = markdown.strip()
+    return (cleaned + '\n') if cleaned else ""
 
 
 def convert_tex_to_markdown(tex_content: str, process_logger: ProcessLogger) -> Optional[str]:
@@ -416,8 +472,9 @@ def process_arxiv(arxiv_id: str, process_logger: ProcessLogger) -> Tuple[Optiona
                     full_tex = resolve_inputs(main_tex, process_logger)
                     if full_tex.strip():
                         markdown = convert_tex_to_markdown(full_tex, process_logger)
-                        if markdown:
+                        if markdown and len(markdown.strip()) >= 200:
                             return markdown, True
+                        process_logger.log("TeX conversion produced empty/insufficient output", "warning")
 
     process_logger.log("TeX source unavailable or conversion failed — trying PDF fallback", "warning")
     markdown = convert_pdf_to_markdown(arxiv_id, process_logger)
@@ -856,7 +913,28 @@ button[data-testid="stBaseButton-primary"]:active {{
     border-radius: 0 8px 8px 0;
 }}
 .st-key-preview_card table {{
-    font-size: 0.9rem !important;
+    display: block !important;
+    width: 100% !important;
+    overflow-x: auto !important;
+    border-collapse: collapse !important;
+    margin: 1.25rem 0 !important;
+    font-size: 0.875rem !important;
+}}
+.st-key-preview_card th {{
+    background: var(--surface-muted) !important;
+    color: var(--text) !important;
+    font-weight: 600 !important;
+    white-space: nowrap !important;
+    padding: 0.55rem 0.75rem !important;
+    border-bottom: 1.5px solid var(--border-strong) !important;
+}}
+.st-key-preview_card td {{
+    padding: 0.5rem 0.75rem !important;
+    border-bottom: 1px solid var(--border) !important;
+    vertical-align: middle !important;
+}}
+.st-key-preview_card tbody tr:nth-child(even) {{
+    background: rgba(242, 239, 234, 0.35);
 }}
 
 /* Conversion log panel */
