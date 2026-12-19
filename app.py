@@ -761,10 +761,36 @@ def _convert_tex_with_citeproc(
             bib_tmpdir.cleanup()
 
 
+def _build_markdown_header(arxiv_id: str, meta: Optional[Dict[str, object]]) -> str:
+    """Build a Markdown title/author header from arXiv metadata.
+
+    Pandoc drops \\title/\\author/affiliations from the TeX body, so the
+    Markdown output gets its document heading from the arXiv API instead
+    (mirrors _build_org_header for Org-mode).
+    """
+    title = meta["title"] if meta and meta.get("title") else f"arXiv:{arxiv_id}"
+    lines = [f"# {title}", ""]
+    if meta and meta.get("authors"):
+        authors = ", ".join(str(a) for a in meta["authors"])  # type: ignore[attr-defined]
+        lines.append(authors)
+        lines.append("")
+    bits = [f"arXiv:{arxiv_id}"]
+    if meta and meta.get("year"):
+        bits.append(str(meta["year"]))
+    bits.append(f"https://arxiv.org/abs/{arxiv_id}")
+    lines.append(" · ".join(bits))
+    lines.append("")
+    lines.append("---")
+    lines.append("")
+    return "\n".join(lines)
+
+
 def convert_tex_to_markdown(
     tex_content: str,
     process_logger: ProcessLogger,
     bibliography_files: Optional[Dict[str, str]] = None,
+    arxiv_id: Optional[str] = None,
+    meta: Optional[Dict[str, object]] = None,
 ) -> Optional[str]:
     process_logger.log(f"Converting LaTeX to Markdown via Pandoc {_get_pandoc_version_str()}")
     # NOTE: link_attributes must stay enabled — disabling it makes Pandoc drop
@@ -787,6 +813,8 @@ def convert_tex_to_markdown(
 
     normalized = _normalize_markdown_math(output)
     process_logger.log("LaTeX to Markdown conversion complete", "success")
+    if arxiv_id and normalized:
+        return _build_markdown_header(arxiv_id, meta) + normalized
     return normalized
 
 
@@ -993,7 +1021,7 @@ def process_arxiv(
                         if output_format == "org":
                             org_text = convert_tex_to_org(full_tex, process_logger, arxiv_id, meta, bib_files)
                             if org_text and len(org_text.strip()) >= 200:
-                                preview_md = convert_tex_to_markdown(full_tex, process_logger, bib_files)
+                                preview_md = convert_tex_to_markdown(full_tex, process_logger, bib_files, arxiv_id, meta)
                                 return {
                                     "output": org_text,
                                     "preview_markdown": preview_md,
@@ -1003,7 +1031,7 @@ def process_arxiv(
                                     "raw_pdf_md": None,
                                 }
                         else:
-                            markdown = convert_tex_to_markdown(full_tex, process_logger, bib_files)
+                            markdown = convert_tex_to_markdown(full_tex, process_logger, bib_files, arxiv_id, meta)
                             if markdown and len(markdown.strip()) >= 200:
                                 return {
                                     "output": markdown,
@@ -1018,18 +1046,21 @@ def process_arxiv(
     process_logger.log("TeX source unavailable or conversion failed — trying PDF fallback", "warning")
     pdf_md = convert_pdf_to_markdown(arxiv_id, process_logger)
     if pdf_md:
+        # raw_pdf_md stays headerless (Org conversion adds its own header);
+        # Markdown output/preview get the arXiv metadata header prepended.
+        md_with_header = _build_markdown_header(arxiv_id, meta) + pdf_md
         if output_format == "org":
             org_text = convert_markdown_to_org(pdf_md, process_logger, arxiv_id, meta)
             return {
                 "output": org_text,
-                "preview_markdown": pdf_md,
+                "preview_markdown": md_with_header,
                 "used_tex": False,
                 "raw_tex": None,
                 "raw_pdf_md": pdf_md,
             }
         return {
-            "output": pdf_md,
-            "preview_markdown": pdf_md,
+            "output": md_with_header,
+            "preview_markdown": md_with_header,
             "used_tex": False,
             "raw_tex": None,
             "raw_pdf_md": pdf_md,
@@ -2467,17 +2498,18 @@ def _switch_output_format(new_format: str):
                 if new_format == "org":
                     converted = convert_tex_to_org(src["raw_tex"], proc_logger, arxiv_id, meta, src.get("bib_files"))
                     if not preview_md:
-                        preview_md = convert_tex_to_markdown(src["raw_tex"], proc_logger, src.get("bib_files"))
+                        preview_md = convert_tex_to_markdown(src["raw_tex"], proc_logger, src.get("bib_files"), arxiv_id, meta)
                 else:
-                    converted = convert_tex_to_markdown(src["raw_tex"], proc_logger, src.get("bib_files"))
+                    converted = convert_tex_to_markdown(src["raw_tex"], proc_logger, src.get("bib_files"), arxiv_id, meta)
                     preview_md = converted
                 used_fallback = False
             elif src.get("raw_pdf_md"):
                 if new_format == "org":
                     converted = convert_markdown_to_org(src["raw_pdf_md"], proc_logger, arxiv_id, meta)
+                    preview_md = _build_markdown_header(arxiv_id, meta) + src["raw_pdf_md"]
                 else:
-                    converted = src["raw_pdf_md"]
-                preview_md = src["raw_pdf_md"]
+                    converted = _build_markdown_header(arxiv_id, meta) + src["raw_pdf_md"]
+                    preview_md = converted
                 used_fallback = True
 
             if converted:
@@ -2687,21 +2719,9 @@ def render_results():
     proc_logger = st.session_state.process_logger
     stats = compute_markdown_stats(output_text)
 
+    # Title/author block lives inside the document preview/output itself
+    # (see _build_markdown_header); result_header only carries pills/actions.
     with st.container(key="result_header"):
-        title = meta["title"] if meta and meta.get("title") else f"arXiv:{arxiv_id}"
-        st.markdown(f'<h2 class="paper-title">{html.escape(str(title))}</h2>', unsafe_allow_html=True)
-
-        if meta and meta.get("authors"):
-            authors: List[str] = meta["authors"]  # type: ignore[assignment]
-            if len(authors) > 5:
-                author_str = ", ".join(authors[:5]) + f", +{len(authors) - 5} more"
-            else:
-                author_str = ", ".join(authors)
-            year = f" ({meta['year']})" if meta.get("year") else ""
-            st.markdown(
-                f'<p class="paper-authors">{html.escape(author_str)}{html.escape(year)}</p>',
-                unsafe_allow_html=True,
-            )
 
         if st.session_state.used_fallback:
             source_pill = '<span class="pill pdf">PDF fallback</span>'
