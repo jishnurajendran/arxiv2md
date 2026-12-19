@@ -379,6 +379,22 @@ def _normalize_colspec(colspec: str) -> str:
 
 def _preprocess_tex(tex_content: str) -> str:
     """Normalize LaTeX wrappers, table cell macros, and glue primitives for Pandoc."""
+    # Pandoc's LaTeX reader drops \\begin{abstract} entirely; surface it as a section.
+    tex_content = re.sub(
+        r'\\begin\{abstract\}(?:\[[^\]]*\])?',
+        r'\n\\section*{Abstract}\n',
+        tex_content,
+    )
+    tex_content = re.sub(r'\\end\{abstract\}', '', tex_content)
+    # Placement args (e.g. [!htbp]) make Pandoc emit raw-HTML figures/tables whose
+    # captions vanish when raw_html is disabled; placement is meaningless in Markdown.
+    tex_content = re.sub(
+        r'\\begin\{(figure\*?|table\*?)\}\s*\[[^\]]*\]',
+        r'\\begin{\1}',
+        tex_content,
+    )
+    # \\cmidrule(lr){2-4} otherwise leaks "(lr) 2-4" into table header cells.
+    tex_content = re.sub(r'\\cmidrule(?:\([^)]*\))?\{[^}]*\}', '', tex_content)
     tex_content = re.sub(
         r'\\begin\{CJK\*?\}(?:\[[^\]]*\])?(?:\{[^}]*\}){1,2}',
         '',
@@ -475,6 +491,41 @@ def _clean_markdown_tables(markdown: str) -> str:
         i += 1
 
     return "\n".join(out)
+
+
+def _strip_pandoc_link_attrs(markdown: str) -> str:
+    """Strip Pandoc `{...}` attribute blocks after links/images (`](url){#id width=...}`).
+
+    link_attributes must stay enabled or Pandoc's Markdown writer silently drops
+    implicit-figure captions; the attribute suffixes are then removed here so
+    output stays plain CommonMark.
+    """
+    return re.sub(r'\]\(([^()\s]+)\)\{[^{}\n]*\}', r'](\1)', markdown)
+
+
+def _collect_bibliography_files(tex_dir: str, tex_content: str) -> Dict[str, str]:
+    """Collect .bib files referenced by \\bibliography/\\addbibresource (fallback: all .bib)."""
+    names: List[str] = []
+    for grp in re.findall(
+        r'\\(?:bibliography|addbibresource)\*?(?:\[[^\]]*\])?\{([^}]+)\}', tex_content
+    ):
+        names.extend(n.strip() for n in grp.split(',') if n.strip())
+    wanted = {
+        (n if n.lower().endswith('.bib') else f'{n}.bib').lower() for n in names
+    }
+    files: Dict[str, str] = {}
+    for root, _, filenames in os.walk(tex_dir):
+        for fname in filenames:
+            if not fname.lower().endswith('.bib'):
+                continue
+            if wanted and fname.lower() not in wanted:
+                continue
+            try:
+                with open(os.path.join(root, fname), 'r', encoding='utf-8', errors='ignore') as f:
+                    files[fname] = f.read()
+            except OSError:
+                continue
+    return files
 
 
 _KATEX_MACRO_RE = re.compile(r'\\(comm|acomm|ketbra|Tr)(?![A-Za-z])')
@@ -614,6 +665,7 @@ def _normalize_markdown_math(markdown: str) -> str:
     )
     # Strip Pandoc raw-HTML spacer comments (e.g. `<!-- -->`{=html})
     markdown = re.sub(r'`<!--\s*-->`\{=html\}', '', markdown)
+    markdown = _strip_pandoc_link_attrs(markdown)
     markdown = _clean_markdown_tables(markdown)
     # Collapse excessive blank lines
     markdown = re.sub(r'\n{3,}', '\n\n', markdown)
@@ -630,50 +682,112 @@ def _get_pandoc_version_str() -> str:
     return "unknown"
 
 
-def convert_tex_to_markdown(tex_content: str, process_logger: ProcessLogger) -> Optional[str]:
+def _materialize_bibliography_args(
+    bibliography_files: Optional[Dict[str, str]],
+) -> Tuple[List[str], Optional[tempfile.TemporaryDirectory]]:
+    """Write .bib contents to a temp dir and return pandoc --citeproc args for them."""
+    if not bibliography_files:
+        return [], None
+    tmpdir = tempfile.TemporaryDirectory()
+    args: List[str] = []
+    for name, content in bibliography_files.items():
+        bib_path = os.path.join(tmpdir.name, os.path.basename(name))
+        try:
+            with open(bib_path, 'w', encoding='utf-8') as f:
+                f.write(content)
+        except OSError:
+            continue
+        args += ['--citeproc', f'--bibliography={bib_path}']
+    if not args:
+        tmpdir.cleanup()
+        return [], None
+    return args, tmpdir
+
+
+def _run_pandoc_convert_text(tex_content: str, to_format: str, extra_args: List[str]) -> str:
+    """Run Pandoc latex->to_format on in-memory TeX; raise RuntimeError on failure."""
+    if pypandoc:
+        return pypandoc.convert_text(
+            tex_content, to_format, format='latex', extra_args=extra_args,
+        )
+    with tempfile.NamedTemporaryFile(mode='w', suffix='.tex', delete=False, encoding='utf-8') as f:
+        f.write(tex_content)
+        tex_file = f.name
+    try:
+        result = subprocess.run(
+            ['pandoc', tex_file, '-f', 'latex', '-t', to_format, *extra_args],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(result.stderr.strip() or 'pandoc failed')
+        return result.stdout
+    finally:
+        if os.path.exists(tex_file):
+            os.unlink(tex_file)
+
+
+def _convert_tex_with_citeproc(
+    tex_content: str,
+    to_format: str,
+    base_extra_args: List[str],
+    bibliography_files: Optional[Dict[str, str]],
+    process_logger: ProcessLogger,
+) -> Optional[str]:
+    """Pandoc-convert TeX, resolving citations via --citeproc when .bib files exist.
+
+    Falls back to plain conversion (raw [@key] citations) if citeproc fails, so a
+    malformed .bib can never lose the whole document.
+    """
+    citeproc_args, bib_tmpdir = _materialize_bibliography_args(bibliography_files)
+    try:
+        if citeproc_args:
+            try:
+                return _run_pandoc_convert_text(
+                    tex_content, to_format, base_extra_args + citeproc_args,
+                )
+            except Exception as e:
+                process_logger.log(
+                    f"Citeproc conversion failed ({e}); retrying without bibliography",
+                    "warning",
+                )
+        return _run_pandoc_convert_text(tex_content, to_format, base_extra_args)
+    except Exception as e:
+        process_logger.log(f"Pandoc conversion failed: {e}", "error")
+        return None
+    finally:
+        if bib_tmpdir is not None:
+            bib_tmpdir.cleanup()
+
+
+def convert_tex_to_markdown(
+    tex_content: str,
+    process_logger: ProcessLogger,
+    bibliography_files: Optional[Dict[str, str]] = None,
+) -> Optional[str]:
     process_logger.log(f"Converting LaTeX to Markdown via Pandoc {_get_pandoc_version_str()}")
+    # NOTE: link_attributes must stay enabled — disabling it makes Pandoc drop
+    # implicit-figure captions entirely. Attribute suffixes are stripped later
+    # by _strip_pandoc_link_attrs.
     pandoc_format = (
         "markdown"
         "-simple_tables-multiline_tables-grid_tables"
         "-raw_html-fenced_divs-native_divs-native_spans-bracketed_spans"
-        "-header_attributes-link_attributes"
+        "-header_attributes"
         "+pipe_tables+tex_math_dollars"
     )
     extra_args = ['--wrap=none', '--strip-comments']
 
-    try:
-        if pypandoc:
-            output = pypandoc.convert_text(
-                tex_content,
-                pandoc_format,
-                format='latex',
-                extra_args=extra_args,
-            )
-        else:
-            with tempfile.NamedTemporaryFile(mode='w', suffix='.tex', delete=False, encoding='utf-8') as f:
-                f.write(tex_content)
-                tex_file = f.name
-            try:
-                result = subprocess.run(
-                    ['pandoc', tex_file, '-f', 'latex', '-t', pandoc_format, *extra_args],
-                    capture_output=True,
-                    text=True,
-                    timeout=120,
-                )
-                if result.returncode != 0:
-                    process_logger.log(f"Pandoc error: {result.stderr}", "error")
-                    return None
-                output = result.stdout
-            finally:
-                if os.path.exists(tex_file):
-                    os.unlink(tex_file)
-
-        normalized = _normalize_markdown_math(output)
-        process_logger.log("LaTeX to Markdown conversion complete", "success")
-        return normalized
-    except Exception as e:
-        process_logger.log(f"Pandoc conversion failed: {e}", "error")
+    output = _convert_tex_with_citeproc(
+        tex_content, pandoc_format, extra_args, bibliography_files, process_logger,
+    )
+    if output is None:
         return None
+
+    normalized = _normalize_markdown_math(output)
+    process_logger.log("LaTeX to Markdown conversion complete", "success")
+    return normalized
 
 
 def _normalize_org_output(org_text: str) -> str:
@@ -720,48 +834,22 @@ def convert_tex_to_org(
     process_logger: ProcessLogger,
     arxiv_id: str,
     meta: Optional[Dict[str, object]] = None,
+    bibliography_files: Optional[Dict[str, str]] = None,
 ) -> Optional[str]:
     process_logger.log(f"Converting LaTeX to Org-mode via Pandoc {_get_pandoc_version_str()}")
     extra_args = ['--wrap=none', '--strip-comments']
 
-    try:
-        if pypandoc:
-            output = pypandoc.convert_text(
-                tex_content,
-                'org',
-                format='latex',
-                extra_args=extra_args,
-            )
-        else:
-            with tempfile.NamedTemporaryFile(mode='w', suffix='.tex', delete=False, encoding='utf-8') as f:
-                f.write(tex_content)
-                tex_file = f.name
-            try:
-                result = subprocess.run(
-                    ['pandoc', tex_file, '-f', 'latex', '-t', 'org', *extra_args],
-                    capture_output=True,
-                    text=True,
-                    timeout=120,
-                )
-                if result.returncode != 0:
-                    process_logger.log(f"Pandoc error: {result.stderr}", "error")
-                    return None
-                output = result.stdout
-            finally:
-                if os.path.exists(tex_file):
-                    os.unlink(tex_file)
-
-        if not output or not output.strip():
-            return None
-
-        cleaned = _normalize_org_output(output)
-        if not cleaned:
-            return None
-        process_logger.log("LaTeX to Org-mode conversion complete", "success")
-        return _build_org_header(arxiv_id, meta) + cleaned
-    except Exception as e:
-        process_logger.log(f"Pandoc Org-mode conversion failed: {e}", "error")
+    output = _convert_tex_with_citeproc(
+        tex_content, 'org', extra_args, bibliography_files, process_logger,
+    )
+    if output is None or not output.strip():
         return None
+
+    cleaned = _normalize_org_output(output)
+    if not cleaned:
+        return None
+    process_logger.log("LaTeX to Org-mode conversion complete", "success")
+    return _build_org_header(arxiv_id, meta) + cleaned
 
 
 def convert_markdown_to_org(
@@ -896,26 +984,33 @@ def process_arxiv(
                 if main_tex:
                     process_logger.log("Resolving \\input and \\include commands")
                     full_tex = _preprocess_tex(resolve_inputs(main_tex, process_logger))
+                    bib_files = _collect_bibliography_files(tmpdir, full_tex)
+                    if bib_files:
+                        process_logger.log(
+                            f"Found bibliography file(s): {', '.join(sorted(bib_files))} (resolving citations)"
+                        )
                     if full_tex.strip():
                         if output_format == "org":
-                            org_text = convert_tex_to_org(full_tex, process_logger, arxiv_id, meta)
+                            org_text = convert_tex_to_org(full_tex, process_logger, arxiv_id, meta, bib_files)
                             if org_text and len(org_text.strip()) >= 200:
-                                preview_md = convert_tex_to_markdown(full_tex, process_logger)
+                                preview_md = convert_tex_to_markdown(full_tex, process_logger, bib_files)
                                 return {
                                     "output": org_text,
                                     "preview_markdown": preview_md,
                                     "used_tex": True,
                                     "raw_tex": full_tex,
+                                    "bib_files": bib_files,
                                     "raw_pdf_md": None,
                                 }
                         else:
-                            markdown = convert_tex_to_markdown(full_tex, process_logger)
+                            markdown = convert_tex_to_markdown(full_tex, process_logger, bib_files)
                             if markdown and len(markdown.strip()) >= 200:
                                 return {
                                     "output": markdown,
                                     "preview_markdown": markdown,
                                     "used_tex": True,
                                     "raw_tex": full_tex,
+                                    "bib_files": bib_files,
                                     "raw_pdf_md": None,
                                 }
                         process_logger.log("TeX conversion produced empty/insufficient output", "warning")
@@ -2370,11 +2465,11 @@ def _switch_output_format(new_format: str):
 
             if src.get("raw_tex"):
                 if new_format == "org":
-                    converted = convert_tex_to_org(src["raw_tex"], proc_logger, arxiv_id, meta)
+                    converted = convert_tex_to_org(src["raw_tex"], proc_logger, arxiv_id, meta, src.get("bib_files"))
                     if not preview_md:
-                        preview_md = convert_tex_to_markdown(src["raw_tex"], proc_logger)
+                        preview_md = convert_tex_to_markdown(src["raw_tex"], proc_logger, src.get("bib_files"))
                 else:
-                    converted = convert_tex_to_markdown(src["raw_tex"], proc_logger)
+                    converted = convert_tex_to_markdown(src["raw_tex"], proc_logger, src.get("bib_files"))
                     preview_md = converted
                 used_fallback = False
             elif src.get("raw_pdf_md"):
@@ -2536,6 +2631,7 @@ def run_conversion():
             st.session_state.cached_source = {
                 "arxiv_id": arxiv_id,
                 "raw_tex": bundle.get("raw_tex"),
+                "bib_files": bundle.get("bib_files"),
                 "raw_pdf_md": bundle.get("raw_pdf_md"),
             }
             st.session_state.format_cache[(arxiv_id, output_format)] = {
