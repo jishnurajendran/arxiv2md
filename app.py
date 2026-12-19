@@ -528,7 +528,7 @@ def _collect_bibliography_files(tex_dir: str, tex_content: str) -> Dict[str, str
     return files
 
 
-_KATEX_MACRO_RE = re.compile(r'\\(comm|acomm|ketbra|Tr)(?![A-Za-z])')
+_KATEX_MACRO_RE = re.compile(r'\\(comm|acomm|ketbra|braket|ket|bra|Tr)\*?(?![A-Za-z])')
 
 
 def _extract_braced_arg(s: str, start: int) -> Optional[Tuple[str, int]]:
@@ -580,13 +580,44 @@ def _normalize_katex_macros(expr: str) -> str:
                 out.append(f"[{a1}, {a2}]" if cmd == 'comm' else f"\\{{{a1}, {a2}\\}}")
                 pos = arg2[1]
                 continue
+        elif cmd == 'ket':
+            # \\ket{X} from physics/braket/qcircuit — unknown to KaTeX.
+            arg1 = _extract_braced_arg(expr, after)
+            if arg1:
+                a1 = _normalize_katex_macros(arg1[0])
+                out.append(f"\\left|{a1}\\right\\rangle")
+                pos = arg1[1]
+                continue
+        elif cmd == 'bra':
+            arg1 = _extract_braced_arg(expr, after)
+            if arg1:
+                a1 = _normalize_katex_macros(arg1[0])
+                out.append(f"\\left\\langle{a1}\\right|")
+                pos = arg1[1]
+                continue
+        elif cmd == 'braket':
+            arg1 = _extract_braced_arg(expr, after)
+            if arg1:
+                arg2 = _extract_braced_arg(expr, arg1[1])
+                a1 = _normalize_katex_macros(arg1[0])
+                if arg2:
+                    a2 = _normalize_katex_macros(arg2[0])
+                    out.append(f"\\left\\langle{a1} \\mid {a2}\\right\\rangle")
+                    pos = arg2[1]
+                elif '|' in a1:
+                    out.append(f"\\left\\langle{a1.replace('|', chr(92) + 'mid ')}\\right\\rangle")
+                    pos = arg1[1]
+                else:
+                    out.append(f"\\left\\langle{a1}\\right\\rangle")
+                    pos = arg1[1]
+                continue
         elif cmd == 'ketbra':
             arg1 = _extract_braced_arg(expr, after)
             if arg1:
                 arg2 = _extract_braced_arg(expr, arg1[1])
                 a1 = _normalize_katex_macros(arg1[0])
                 a2 = _normalize_katex_macros(arg2[0]) if arg2 else a1
-                out.append(f"\\ket{{{a1}}}\\bra{{{a2}}}")
+                out.append(f"\\left|{a1}\\right\\rangle\\left\\langle{a2}\\right|")
                 pos = arg2[1] if arg2 else arg1[1]
                 continue
         elif cmd == 'Tr':
@@ -1165,7 +1196,7 @@ def audit_conversion_output(
 
     # 1. KaTeX-unsupported macros or bare & inside display math
     katex_bad_re = re.compile(
-        r'\\(?:mbox(?=\s*\{)|nonumber\b|notag\b|begin\{(?:eqnarray|split)\b|footnotesize\b|scriptsize\b|intertext\b|hdashline\b)'
+        r'\\(?:mbox(?=\s*\{)|ket\*?(?=\s*\{)|bra\*?(?=\s*\{)|braket\b|nonumber\b|notag\b|begin\{(?:eqnarray|split)\b|footnotesize\b|scriptsize\b|intertext\b|hdashline\b)'
     )
     math_issues: List[str] = []
     for m in re.finditer(r'\$\$(.*?)\$\$|(?<!\$)\$(?!\$)([^$\n]+?)(?<!\$)\$(?!\$)', prev_no_code, re.DOTALL):
